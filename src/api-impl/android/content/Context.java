@@ -694,10 +694,10 @@ public abstract class Context {
 		return checkCallingOrSelfPermission(permission);
 	}
 
-	/* ATL runs one app and no IPC: like AOSP outside of a binder call, there is no calling process that could
-	 * hold a permission, and the app itself may access its own URIs */
+	/* ATL runs all loaded packages in one process under one uid: the calling package is the app itself, like
+	 * checkCallingOrSelfPermission (AOSP outside of a binder call) */
 	public int checkCallingPermission(String permission) {
-		return PackageManager.PERMISSION_DENIED;
+		return checkCallingOrSelfPermission(permission);
 	}
 
 	public void enforceCallingPermission(String permission, String message) {
