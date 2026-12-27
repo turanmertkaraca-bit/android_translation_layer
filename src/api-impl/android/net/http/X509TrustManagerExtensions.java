@@ -2,8 +2,10 @@ package android.net.http;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.security.GeneralSecurityException;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Arrays;
 import java.util.List;
@@ -14,12 +16,38 @@ public class X509TrustManagerExtensions {
 	private final X509TrustManager mTrustManager;
 
 	public X509TrustManagerExtensions(X509TrustManager tm) {
+		if (tm == null) {
+			throw new IllegalArgumentException("TrustManager must not be null");
+		}
 		mTrustManager = tm;
 	}
 
 	public List<X509Certificate> checkServerTrusted(X509Certificate[] chain,
-	                                                String authType, String host) {
-		return Arrays.asList(chain);
+	                                                String authType, String host) throws CertificateException {
+		mTrustManager.checkServerTrusted(chain, authType);
+		List<X509Certificate> result = new ArrayList<X509Certificate>(Arrays.asList(chain));
+		if (chain.length > 0) {
+			X509Certificate last = chain[chain.length - 1];
+			if (!last.getSubjectX500Principal().equals(last.getIssuerX500Principal())) {
+				X509Certificate[] accepted = mTrustManager.getAcceptedIssuers();
+				if (accepted != null) {
+					for (X509Certificate issuer : accepted) {
+						if (issuer == null || issuer.equals(last)
+						    || !issuer.getSubjectX500Principal().equals(last.getIssuerX500Principal())) {
+							continue;
+						}
+						try {
+							last.verify(issuer.getPublicKey());
+						} catch (GeneralSecurityException e) {
+							continue;
+						}
+						result.add(issuer);
+						break;
+					}
+				}
+			}
+		}
+		return Collections.unmodifiableList(result);
 	}
 
 	/* AOSP X509TrustManagerExtensions.checkServerTrusted(chain, ocspData, tlsSctData, authType, host), duck-typed
