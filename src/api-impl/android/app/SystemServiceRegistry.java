@@ -26,6 +26,7 @@ import android.adservices.signals.ProtectedSignalsManager;
 import android.adservices.topics.TopicsManager;
 import android.app.admin.DevicePolicyManager;
 import android.app.job.JobScheduler;
+import android.app.usage.NetworkStatsManager;
 import android.app.usage.StorageStatsManager;
 import android.app.usage.UsageStatsManager;
 import android.appwidget.AppWidgetManager;
@@ -569,6 +570,13 @@ public final class SystemServiceRegistry {
             @Override
             public UsageStatsManager createService(ContextImpl ctx) {
                 return new UsageStatsManager();
+            }});
+
+        registerService(Context.NETWORK_STATS_SERVICE, NetworkStatsManager.class,
+                new CachedServiceFetcher<NetworkStatsManager>() {
+            @Override
+            public NetworkStatsManager createService(ContextImpl ctx) {
+                return new NetworkStatsManager();
             }});
 
         registerService(Context.STORAGE_STATS_SERVICE, StorageStatsManager.class,

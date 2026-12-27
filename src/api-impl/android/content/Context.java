@@ -140,6 +140,7 @@ public abstract class Context {
 	public static final String TV_INPUT_SERVICE = "tv_input";
 	public static final String USAGE_STATS_SERVICE = "usagestats";
 	public static final String STORAGE_STATS_SERVICE = "storagestats";
+	public static final String NETWORK_STATS_SERVICE = "netstats";
 	public static final String MEDIA_PROJECTION_SERVICE = "media_projection";
 	public static final String APPWIDGET_SERVICE = "appwidget";
 	public static final String SHORTCUT_SERVICE = "shortcut";
