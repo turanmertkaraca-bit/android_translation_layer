@@ -425,7 +425,10 @@ JNIEXPORT jboolean JNICALL Java_com_android_bluetooth_bluez_BluezBus_nativeInit(
 		android_log_printf(ANDROID_LOG_INFO, "BluezBus", "no system bus: %s", error->message);
 		return JNI_FALSE;
 	}
-	run_on_main(subscribe, NULL);
+	/* Subscribe on this thread: the thread-default context of a native thread is the global default context,
+	 * so the callbacks still run in the main loop. Waiting for the main thread (run_on_main) deadlocks when
+	 * the main thread is blocked in a Dagger provider that needs Bluez.get() while this thread holds its lock. */
+	subscribe(NULL);
 	return JNI_TRUE;
 }
 
