@@ -23,6 +23,7 @@ struct _NinePatchPaintable {
 	GObject parent_instance;
 	GdkTexture *texture;
 	struct Res_png_9patch *chunk;
+	uint32_t chunk_size;
 	int width;
 	int height;
 	int strechy_width;
@@ -34,3 +35,4 @@ struct _NinePatchPaintable {
 G_DECLARE_FINAL_TYPE(NinePatchPaintable, ninepatch_paintable, NINEPATCH, PAINTABLE, GObject)
 
 GdkPaintable *ninepatch_paintable_new(struct Res_png_9patch *chunk, uint32_t chunk_size, GdkTexture *texture);
+GdkPaintable *ninepatch_paintable_clone(NinePatchPaintable *src);

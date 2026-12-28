@@ -1,6 +1,8 @@
 #include <arpa/inet.h>
 #include <graphene.h>
 #include <gtk/gtk.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "NinePatchPaintable.h"
 
@@ -174,10 +176,35 @@ GdkPaintable *ninepatch_paintable_new(struct Res_png_9patch *chunk, uint32_t chu
 
 	NinePatchPaintable *ninepatch = NINEPATCH_PAINTABLE(g_object_new(ninepatch_paintable_get_type(), NULL));
 	ninepatch->chunk = chunk;
+	ninepatch->chunk_size = chunk_size;
 	ninepatch->width = width;
 	ninepatch->height = height;
 	ninepatch->strechy_width = strechy_width;
 	ninepatch->strechy_height = strechy_height;
 	ninepatch->texture = texture;
 	return GDK_PAINTABLE(ninepatch);
+}
+
+/* AOSP NinePatchDrawable.getConstantState() returns a state that makes copies of the drawable. The copy has its
+ * own paintable (so tint/color filter changes on one bubble do not change the other), with its own copy of the
+ * decoded 9-patch chunk and a reference on the shared texture. */
+GdkPaintable *ninepatch_paintable_clone(NinePatchPaintable *src)
+{
+	NinePatchPaintable *clone = NINEPATCH_PAINTABLE(g_object_new(ninepatch_paintable_get_type(), NULL));
+	clone->width = src->width;
+	clone->height = src->height;
+	clone->strechy_width = src->strechy_width;
+	clone->strechy_height = src->strechy_height;
+	clone->tint = src->tint;
+	clone->tint_multiply = src->tint_multiply;
+	clone->scale = src->scale;
+	clone->chunk_size = src->chunk_size;
+	if (src->chunk && src->chunk_size) {
+		clone->chunk = malloc(src->chunk_size);
+		if (clone->chunk)
+			memcpy(clone->chunk, src->chunk, src->chunk_size);
+	}
+	if (src->texture)
+		clone->texture = g_object_ref(src->texture);
+	return GDK_PAINTABLE(clone);
 }

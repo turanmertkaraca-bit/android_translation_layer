@@ -76,6 +76,13 @@ JNIEXPORT jlong JNICALL Java_android_graphics_drawable_NinePatchDrawable_nativeC
 	return _INTPTR(paintable);
 }
 
+JNIEXPORT jlong JNICALL Java_android_graphics_drawable_NinePatchDrawable_nativeClone(JNIEnv *env, jobject this, jlong paintable_ptr)
+{
+	if (!paintable_ptr)
+		return 0;
+	return _INTPTR(ninepatch_paintable_clone(NINEPATCH_PAINTABLE(_PTR(paintable_ptr))));
+}
+
 JNIEXPORT void JNICALL Java_android_graphics_drawable_NinePatchDrawable_nativeSetTint(JNIEnv *env, jobject this, jlong paintable_ptr, jint color, jboolean multiply)
 {
 	NinePatchPaintable *paintable = NINEPATCH_PAINTABLE(_PTR(paintable_ptr));

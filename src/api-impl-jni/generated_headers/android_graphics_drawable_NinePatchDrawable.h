@@ -25,6 +25,14 @@ JNIEXPORT jlong JNICALL Java_android_graphics_drawable_NinePatchDrawable_nativeC
 
 /*
  * Class:     android_graphics_drawable_NinePatchDrawable
+ * Method:    nativeClone
+ * Signature: (J)J
+ */
+JNIEXPORT jlong JNICALL Java_android_graphics_drawable_NinePatchDrawable_nativeClone
+  (JNIEnv *, jobject, jlong);
+
+/*
+ * Class:     android_graphics_drawable_NinePatchDrawable
  * Method:    nativeSetTint
  * Signature: (JIZ)V
  */
