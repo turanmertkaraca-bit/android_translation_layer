@@ -8,6 +8,56 @@
 
 #include "../generated_headers/android_graphics_BitmapFactory.h"
 
+/* the mime type of the encoded image, as AOSP's SkCodec::getEncodedFormat() gives it to BitmapFactory;
+ * NULL when the signature is not one of the formats ATL decodes */
+static const char *detect_mime_type(const guint8 *data, gsize size)
+{
+	static const guint8 png_signature[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' };
+
+	if (size >= sizeof(png_signature) && !memcmp(data, png_signature, sizeof(png_signature)))
+		return "image/png";
+	if (size >= 3 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff)
+		return "image/jpeg";
+	if (size >= 6 && (!memcmp(data, "GIF87a", 6) || !memcmp(data, "GIF89a", 6)))
+		return "image/gif";
+	if (size >= 12 && !memcmp(data, "RIFF", 4) && !memcmp(data + 8, "WEBP", 4))
+		return "image/webp";
+	if (size >= 2 && data[0] == 'B' && data[1] == 'M')
+		return "image/bmp";
+	if (size >= 4 && data[0] == 0 && data[1] == 0 && (data[2] == 1 || data[2] == 2) && data[3] == 0)
+		return "image/x-ico";
+	if (size >= 4 && (!memcmp(data, "II*\0", 4) || !memcmp(data, "MM\0*", 4)))
+		return "image/tiff";
+	return NULL;
+}
+
+/* BitmapFactory.Options.outMimeType: the mime type of a successfully decoded image, null for an unknown
+ * format or a failed decode */
+static void set_out_mime_type(JNIEnv *env, jobject opts, const char *mime)
+{
+	if (!opts)
+		return;
+	jclass opts_class = (*env)->GetObjectClass(env, opts);
+	jfieldID field = (*env)->GetFieldID(env, opts_class, "outMimeType", "Ljava/lang/String;");
+	if (!field) {
+		(*env)->ExceptionClear(env);
+		(*env)->DeleteLocalRef(env, opts_class);
+		return;
+	}
+	if (mime) {
+		jstring jmime = (*env)->NewStringUTF(env, mime);
+		if (jmime) {
+			(*env)->SetObjectField(env, opts, field, jmime);
+			(*env)->DeleteLocalRef(env, jmime);
+		} else {
+			(*env)->ExceptionClear(env);
+		}
+	} else {
+		(*env)->SetObjectField(env, opts, field, NULL);
+	}
+	(*env)->DeleteLocalRef(env, opts_class);
+}
+
 struct _JavaInputStream {
 	GInputStream parent_instance;
 
@@ -181,6 +231,7 @@ static GdkTexture *gray_to_alpha(GdkTexture *gray, int factor)
 
 JNIEXPORT jlong JNICALL Java_android_graphics_BitmapFactory_nativeDecodeStream(JNIEnv *env, jclass, jobject is, jbyteArray storage, jobject outPadding, jobject opts, jobjectArray outNinePatchChunk)
 {
+	set_out_mime_type(env, opts, NULL);
 	GInputStream *stream = java_input_stream_new(env, is, storage);
 	GOutputStream *memory = g_memory_output_stream_new_resizable();
 	gssize spliced = g_output_stream_splice(memory, stream, G_OUTPUT_STREAM_SPLICE_CLOSE_SOURCE | G_OUTPUT_STREAM_SPLICE_CLOSE_TARGET, NULL, NULL);
@@ -191,6 +242,10 @@ JNIEXPORT jlong JNICALL Java_android_graphics_BitmapFactory_nativeDecodeStream(J
 	}
 	GBytes *bytes = g_memory_output_stream_steal_as_bytes(G_MEMORY_OUTPUT_STREAM(memory));
 	g_object_unref(memory);
+
+	gsize data_size;
+	const guint8 *data = g_bytes_get_data(bytes, &data_size);
+	const char *mime = detect_mime_type(data, data_size);
 
 	jbyteArray chunk = NULL;
 	if (outNinePatchChunk || outPadding) {
@@ -231,10 +286,12 @@ JNIEXPORT jlong JNICALL Java_android_graphics_BitmapFactory_nativeDecodeStream(J
 			GdkTexture *alpha = gray_to_alpha(texture, factor);
 			g_object_unref(texture);
 			g_bytes_unref(bytes);
+			set_out_mime_type(env, opts, mime);
 			return _INTPTR(alpha);
 		}
 		if (texture && sample <= 1) {
 			g_bytes_unref(bytes);
+			set_out_mime_type(env, opts, mime);
 			return _INTPTR(texture);
 		}
 		g_clear_object(&texture);
@@ -269,6 +326,7 @@ JNIEXPORT jlong JNICALL Java_android_graphics_BitmapFactory_nativeDecodeStream(J
 
 	GdkTexture *texture = gdk_texture_new_for_pixbuf(pixbuf);
 	g_object_unref(pixbuf);
+	set_out_mime_type(env, opts, mime);
 	return _INTPTR(texture);
 }
 
