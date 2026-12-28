@@ -64,6 +64,25 @@ public final class ATLLoadedAppManager {
 		return loaded_apps.get(packageName);
 	}
 
+	/* The packages whose code shares this process: the primary app and every package loaded into it (Play
+	 * Services and their modules). ActivityManager's RunningAppProcessInfo.pkgList lists them like the packages
+	 * of a shared uid on AOSP, so Binder callers are not mistaken for the primary app alone. */
+	public static String[] getPackagesInProcess() {
+		ArrayList<String> packages = new ArrayList<>();
+		packages.add(ATLLoadedApp.getPrimaryApplication().pkg.packageName);
+		synchronized (load_lock) {
+			for (String packageName : loaded_apps.keySet()) {
+				if (!packages.contains(packageName))
+					packages.add(packageName);
+			}
+			for (String packageName : loaded_packages.keySet()) {
+				if (!packages.contains(packageName))
+					packages.add(packageName);
+			}
+		}
+		return packages.toArray(new String[0]);
+	}
+
 	@Nullable
 	public static ATLLoadedApp getAppFromPackageName(String packageName) {
 		ATLLoadedApp app = peekAppFromPackageName(packageName);

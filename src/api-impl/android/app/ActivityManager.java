@@ -1,6 +1,7 @@
 package android.app;
 
 import android.atl.ATLLoadedApp;
+import android.atl.ATLLoadedAppManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.pm.ConfigurationInfo;
@@ -191,8 +192,9 @@ public class ActivityManager {
 	/* the app's processes (android:process, see ATLProcess); a process started by the main process knows itself */
 	public List<RunningAppProcessInfo> getRunningAppProcesses() {
 		ArrayList<RunningAppProcessInfo> ret = new ArrayList<>();
+		String[] packages = ATLLoadedAppManager.getPackagesInProcess();
 		for (java.util.Map.Entry<Integer, String> p : android.atl.ATLProcess.runningProcesses().entrySet())
-			ret.add(new RunningAppProcessInfo(p.getValue(), p.getKey(), new String[] {ATLLoadedApp.getPrimaryApplication().pkg.packageName}));
+			ret.add(new RunningAppProcessInfo(p.getValue(), p.getKey(), packages));
 		return ret;
 	}
 
