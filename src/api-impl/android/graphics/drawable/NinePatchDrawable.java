@@ -49,6 +49,53 @@ public class NinePatchDrawable extends Drawable {
 		this(res, patch.getBitmap(), patch.getChunk(), new Rect(), null);
 	}
 
+	/* AOSP NinePatchDrawable(NinePatchState): a copy from the constant state, with its own native paintable */
+	private NinePatchDrawable(NinePatchDrawable src) {
+		if (src.paintable != 0)
+			setPaintable(nativeClone(src.paintable));
+		sourcePadding = src.sourcePadding != null ? new Rect(src.sourcePadding) : null;
+		mPadding = src.mPadding != null ? new Rect(src.mPadding) : null;
+		tintList = src.tintList;
+		tintMode = src.tintMode;
+		colorFilter = src.colorFilter;
+		setChangingConfigurations(src.getChangingConfigurations());
+		if (paintable != 0 && (tintList != null || colorFilter != null))
+			updateNativeTint();
+	}
+
+	/* AOSP NinePatchDrawable.getConstantState(): always a state on Android (NinePatchState); apps (WhatsApp)
+	 * take the state and its non-null newDrawable() for granted. The state keeps a snapshot copy of this
+	 * drawable, so later tint changes on this one do not change the copies it creates. */
+	@Override
+	public ConstantState getConstantState() {
+		NinePatchDrawable snapshot = new NinePatchDrawable(this);
+		snapshot.setChangingConfigurations(getChangingConfigurations());
+		return new NinePatchState(snapshot);
+	}
+
+	private static final class NinePatchState extends ConstantState {
+		private final NinePatchDrawable snapshot;
+
+		NinePatchState(NinePatchDrawable snapshot) {
+			this.snapshot = snapshot;
+		}
+
+		@Override
+		public Drawable newDrawable() {
+			return new NinePatchDrawable(snapshot);
+		}
+
+		@Override
+		public Drawable newDrawable(Resources res) {
+			return new NinePatchDrawable(snapshot);
+		}
+
+		@Override
+		public int getChangingConfigurations() {
+			return snapshot.getChangingConfigurations();
+		}
+	}
+
 	NinePatchDrawable(String path) {
 		setPaintable(nativeCreate(path));
 	}
@@ -179,6 +226,7 @@ public class NinePatchDrawable extends Drawable {
 
 	private native long nativeCreate(byte[] data, long texture);
 	private native long nativeCreate(String path);
+	private native long nativeClone(long paintable);
 	private native void nativeSetTint(long paintable, int tint, boolean multiply);
 	private native void nativeSetScale(long paintable, float scale);
 	private native int nativeGetWidth(long paintable);
