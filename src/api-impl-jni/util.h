@@ -65,6 +65,9 @@ void atl_safe_gtk_label_set_markup(GtkLabel *label, const char *markup);
 void atl_safe_gtk_widget_set_visible(GtkWidget *widget, gboolean visible);
 void atl_safe_gtk_widget_queue_allocate(GtkWidget *widget);
 void atl_safe_gtk_widget_queue_resize(GtkWidget *widget);
+/* Cached GtkCssProvider for generated widget CSS (main thread only): per-widget CSS providers are created
+ * for every color/typeface/padding/background change and would re-parse the same few strings constantly. */
+GtkCssProvider *atl_get_css_provider(const char *css);
 void atl_unref_on_main_thread(gpointer object);
 void atl_paintable_invalidate(GdkPaintable *paintable, gboolean size);
 PangoContext *atl_pango_context(void);

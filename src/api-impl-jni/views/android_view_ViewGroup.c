@@ -66,6 +66,8 @@ JNIEXPORT void JNICALL Java_android_view_ViewGroup_native_1drawChild(JNIEnv *env
 {
 	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
 	GtkWidget *child = gtk_widget_get_parent(GTK_WIDGET(_PTR(child_ptr)));
+	if (WRAPPER_IS_WIDGET(child) && WRAPPER_WIDGET(child)->gone && !WRAPPER_WIDGET(child)->animating)
+		return;
 	GdkSnapshot *snapshot = GDK_SNAPSHOT(_PTR(snapshot_ptr));
 	gtk_widget_queue_draw(child); // FIXME: why didn't compose UI invalidate the child?
 	wrapper_widget_snapshot_shadow(widget, child, snapshot);

@@ -243,6 +243,15 @@ static gboolean do_set_visible_idle(gpointer data)
 	return G_SOURCE_REMOVE;
 }
 
+/* the actual label content; defer while a snapshot/layout is running, and skip an unchanged text */
+static void apply_label_content(GtkLabel *label, const char *text, gboolean markup)
+{
+	if (markup)
+		gtk_label_set_markup(label, text);
+	else
+		gtk_label_set_text(label, text);
+}
+
 struct pending_label_content {
 	gboolean markup;
 	char *text;
@@ -264,10 +273,8 @@ static gboolean apply_label_content_idle(gpointer data)
 		char *text = g_strdup(pending->text);
 		g_object_set_data_full(G_OBJECT(label), "atl-label-content-pending", NULL,
 		                       free_pending_label_content);
-		if (markup)
-			gtk_label_set_markup(GTK_LABEL(label), text);
-		else
-			gtk_label_set_text(GTK_LABEL(label), text);
+		apply_label_content(GTK_LABEL(label), text, markup);
+		g_object_set_data(G_OBJECT(label), "atl-label-applied-markup", GINT_TO_POINTER(markup ? 1 : 0));
 		g_free(text);
 	}
 	g_object_set_data(G_OBJECT(label), "atl-label-content-pending-id", NULL);
@@ -277,6 +284,9 @@ static gboolean apply_label_content_idle(gpointer data)
 
 static void set_label_content(GtkLabel *label, const char *str, gboolean markup)
 {
+	const char *value = str ? str : "";
+	gboolean applied_markup = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(label), "atl-label-applied-markup"));
+	const char *current = gtk_label_get_text(label); // plain text only reliable when no markup was applied
 	if (!snapshot_in_progress && atl_layout_phase_depth == 0) {
 		guint id = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(label), "atl-label-content-pending-id"));
 		if (id) {
@@ -285,13 +295,15 @@ static void set_label_content(GtkLabel *label, const char *str, gboolean markup)
 		}
 		g_object_set_data_full(G_OBJECT(label), "atl-label-content-pending", NULL,
 		                       free_pending_label_content);
-		if (markup)
-			gtk_label_set_markup(label, str);
-		else
-			gtk_label_set_text(label, str);
+		if (!applied_markup && !markup && current && strcmp(current, value) == 0)
+			return;
+		apply_label_content(label, value, markup);
+		g_object_set_data(G_OBJECT(label), "atl-label-applied-markup", GINT_TO_POINTER(markup ? 1 : 0));
 		return;
 	}
 	struct pending_label_content *pending = g_object_get_data(G_OBJECT(label), "atl-label-content-pending");
+	if (pending && pending->markup == markup && strcmp(pending->text, value) == 0)
+		return;
 	if (!pending) {
 		pending = g_new0(struct pending_label_content, 1);
 		g_object_set_data_full(G_OBJECT(label), "atl-label-content-pending", pending,
@@ -300,7 +312,7 @@ static void set_label_content(GtkLabel *label, const char *str, gboolean markup)
 		g_free(pending->text);
 	}
 	pending->markup = markup;
-	pending->text = g_strdup(str ? str : "");
+	pending->text = g_strdup(value);
 	if (!g_object_get_data(G_OBJECT(label), "atl-label-content-pending-id")) {
 		guint id = g_idle_add_full(G_PRIORITY_HIGH_IDLE + 10, apply_label_content_idle,
 		                           g_object_ref(label), NULL);
@@ -341,6 +353,27 @@ void atl_safe_gtk_label_set_text(GtkLabel *label, const char *str)
 void atl_safe_gtk_label_set_markup(GtkLabel *label, const char *markup)
 {
 	set_label_content(label, markup, TRUE);
+}
+
+/* shared GtkCssProvider cache: keys are the CSS text, values are ref-counted providers. Widgets borrow them
+ * (gtk_style_context_add_provider() takes its own reference, and the cache keeps the pointer valid after a
+ * widget drops its provider). Capped so dynamically changing CSS (e.g. animated paddings) cannot grow it
+ * without bound: clearing only drops the cache's references, a provider still in use stays alive in its style
+ * context. */
+GtkCssProvider *atl_get_css_provider(const char *css)
+{
+	static GHashTable *providers;
+	if (!providers)
+		providers = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
+	GtkCssProvider *provider = g_hash_table_lookup(providers, css);
+	if (!provider) {
+		if (g_hash_table_size(providers) >= 2048)
+			g_hash_table_remove_all(providers);
+		provider = gtk_css_provider_new();
+		gtk_css_provider_load_from_string(provider, css);
+		g_hash_table_insert(providers, g_strdup(css), provider);
+	}
+	return provider;
 }
 
 void atl_safe_gtk_widget_set_visible(GtkWidget *widget, gboolean visible)

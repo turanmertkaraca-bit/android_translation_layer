@@ -6,7 +6,6 @@ import android.view.DisplayListCanvas;
 import android.view.RenderNode;
 import java.util.Arrays;
 import java.util.BitSet;
-import java.util.Stack;
 
 /**
  * GskCanvas:
@@ -15,7 +14,10 @@ import java.util.Stack;
 public class GskCanvas extends DisplayListCanvas {
 	public long snapshot;
 	private int[] push_history = null;
-	private Stack<Matrix> state_stack = new Stack<>();
+	/* Save states as a reusable stack of matrices: every save() used to allocate a new Matrix (and a native
+	 * matrix behind it) on each frame. The array is grown as needed and each level is reset on save. */
+	private Matrix[] state_stack = new Matrix[16];
+	private int state_depth = 1;
 	/* the save levels that saveLayer() opened as an isolated GSK layer, and how many are open */
 	private BitSet layer_levels = new BitSet();
 	private int layers = 0;
@@ -39,7 +41,7 @@ public class GskCanvas extends DisplayListCanvas {
 	@Export
 	public GskCanvas(long snapshot) {
 		this.snapshot = snapshot;
-		state_stack.push(new Matrix());
+		state_stack[0] = new Matrix();
 		/* the unit of a GTK snapshot is a logical pixel, which ATL gives the device density */
 		setDensity(android.util.DisplayMetrics.DENSITY_DEVICE);
 	}
@@ -89,8 +91,16 @@ public class GskCanvas extends DisplayListCanvas {
 	@Override
 	public int save() {
 		native_save(snapshot);
-		state_stack.push(new Matrix(state_stack.peek()));
-		return getSaveCount() - 1;
+		int level = state_depth;
+		if (level >= state_stack.length)
+			state_stack = Arrays.copyOf(state_stack, state_stack.length * 2);
+		Matrix previous = state_stack[level - 1];
+		if (state_stack[level] == null)
+			state_stack[level] = new Matrix(previous);
+		else
+			state_stack[level].set(previous);
+		state_depth++;
+		return state_depth - 1;
 	}
 
 	@Override
@@ -106,7 +116,7 @@ public class GskCanvas extends DisplayListCanvas {
 			layer_levels.clear(save_count);
 			layers--;
 		}
-		state_stack.pop();
+		state_depth--;
 		native_restore(snapshot);
 	}
 
@@ -209,38 +219,38 @@ public class GskCanvas extends DisplayListCanvas {
 
 	@Override
 	public int getSaveCount() {
-		return state_stack.size();
+		return state_depth;
 	}
 
 	@Override
 	public void translate(float dx, float dy) {
 		native_translate(snapshot, dx, dy);
-		state_stack.peek().preTranslate(dx, dy);
+		state_stack[state_depth - 1].preTranslate(dx, dy);
 	}
 
 	@Override
 	public void rotate(float degrees) {
 		native_rotate(snapshot, degrees);
-		state_stack.peek().preRotate(degrees);
+		state_stack[state_depth - 1].preRotate(degrees);
 	}
 
 	@Override
 	public void scale(float sx, float sy) {
 		native_scale(snapshot, sx, sy);
-		state_stack.peek().preScale(sx, sy);
+		state_stack[state_depth - 1].preScale(sx, sy);
 	}
 
 	@Override
 	public void concat(Matrix matrix) {
 		if (matrix != null) {
 			native_concat(snapshot, matrix.native_instance);
-			state_stack.peek().preConcat(matrix);
+			state_stack[state_depth - 1].preConcat(matrix);
 		}
 	}
 
 	@Override
 	public void getMatrix(Matrix matrix) {
-		matrix.set(state_stack.peek());
+		matrix.set(state_stack[state_depth - 1]);
 	}
 
 	@Override

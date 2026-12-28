@@ -11,6 +11,49 @@
 
 G_DEFINE_TYPE(WrapperWidget, wrapper_widget, GTK_TYPE_WIDGET)
 
+/* Cached field IDs of the per-frame snapshot path: looking them up with GetObjectClass() + GetFieldID() on
+ * every draw (and every view of the tree) was a measurable part of the snapshot cost. Main thread only. */
+static struct {
+	jclass view_class;
+	jfieldID animation_more;
+	jclass canvas_class;
+	jfieldID canvas_stretch_x;
+	jfieldID canvas_stretch_y;
+	jfieldID canvas_snapshot;
+	jfieldID canvas_width;
+	jfieldID canvas_height;
+	jfieldID canvas_drew_render_node;
+	jfieldID canvas_defer_render_nodes;
+	jfieldID canvas_deferred_children;
+} snapshot_fields;
+
+static void ensure_view_snapshot_fields(JNIEnv *env, jobject view)
+{
+	if (snapshot_fields.view_class || !view)
+		return;
+	jclass cls = (*env)->GetObjectClass(env, view);
+	snapshot_fields.view_class = (jclass)(*env)->NewGlobalRef(env, cls);
+	(*env)->DeleteLocalRef(env, cls);
+	snapshot_fields.animation_more = (*env)->GetFieldID(env, snapshot_fields.view_class, "animationMore", "Z");
+}
+
+static void ensure_canvas_snapshot_fields(JNIEnv *env, jobject canvas)
+{
+	if (snapshot_fields.canvas_class || !canvas)
+		return;
+	jclass cls = (*env)->GetObjectClass(env, canvas);
+	snapshot_fields.canvas_class = (jclass)(*env)->NewGlobalRef(env, cls);
+	(*env)->DeleteLocalRef(env, cls);
+	snapshot_fields.canvas_stretch_x = (*env)->GetFieldID(env, snapshot_fields.canvas_class, "stretch_x", "F");
+	snapshot_fields.canvas_stretch_y = (*env)->GetFieldID(env, snapshot_fields.canvas_class, "stretch_y", "F");
+	snapshot_fields.canvas_snapshot = (*env)->GetFieldID(env, snapshot_fields.canvas_class, "snapshot", "J");
+	snapshot_fields.canvas_width = (*env)->GetFieldID(env, snapshot_fields.canvas_class, "width", "I");
+	snapshot_fields.canvas_height = (*env)->GetFieldID(env, snapshot_fields.canvas_class, "height", "I");
+	snapshot_fields.canvas_drew_render_node = (*env)->GetFieldID(env, snapshot_fields.canvas_class, "drew_render_node", "Z");
+	snapshot_fields.canvas_defer_render_nodes = (*env)->GetFieldID(env, snapshot_fields.canvas_class, "defer_render_nodes", "Z");
+	snapshot_fields.canvas_deferred_children = (*env)->GetFieldID(env, snapshot_fields.canvas_class, "deferred_children", "Landroid/view/RenderNode;");
+}
+
 typedef enum { ATL_ID = 1,
 	       ATL_ID_NAME,
 	       ATL_CLASS_NAME,
@@ -404,6 +447,8 @@ static void wrapper_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
 	WrapperWidget *wrapper = WRAPPER_WIDGET(widget);
 	if (wrapper->singular_matrix) // scaled to nothing
 		return;
+	if (wrapper->gone && !wrapper->animating) // GONE: not drawn; the GTK hide may still be waiting for an idle
+		return;
 	snapshot_in_progress++;
 
 	jobject transformation = NULL;
@@ -411,6 +456,7 @@ static void wrapper_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
 	if (wrapper->animating && wrapper->jobj) {
 		/* view animation: the transformation applies to everything the view draws (AOSP: View.draw() with applyLegacyAnimation()) */
 		JNIEnv *env = get_jni_env();
+		ensure_view_snapshot_fields(env, wrapper->jobj);
 		transformation = J__View__applyLegacyAnimation(env, wrapper->jobj);
 		if ((*env)->ExceptionCheck(env)) {
 			(*env)->ExceptionDescribe(env);
@@ -430,7 +476,7 @@ static void wrapper_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
 			}
 			(*env)->DeleteLocalRef(env, transformation);
 		}
-		if (!_GET_BOOL_FIELD(wrapper->jobj, "animationMore") && wrapper->animation_tick) {
+		if (!(*env)->GetBooleanField(env, wrapper->jobj, snapshot_fields.animation_more) && wrapper->animation_tick) {
 			gtk_widget_remove_tick_callback(widget, wrapper->animation_tick);
 			wrapper->animation_tick = 0;
 		}
@@ -456,17 +502,18 @@ static void wrapper_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
 	}
 	if (wrapper->have_custom_draw_method) {
 		JNIEnv *env = get_jni_env();
+		ensure_canvas_snapshot_fields(env, wrapper->canvas);
 		/* AOSP: EdgeEffect.draw() stretches the RenderNode of the view it draws into; View clears the
 		 * stretch before each draw and hwui applies it when it draws the node. A view that stretched
 		 * before draws into its own snapshot here, so the stretch can be applied to all it drew. */
 		GdkSnapshot *content = (wrapper->may_stretch || wrapper->defers_render_nodes) ? gtk_snapshot_new() : snapshot;
-		_SET_FLOAT_FIELD(wrapper->canvas, "stretch_x", 0);
-		_SET_FLOAT_FIELD(wrapper->canvas, "stretch_y", 0);
-		_SET_LONG_FIELD(wrapper->canvas, "snapshot", _INTPTR(content));
+		(*env)->SetFloatField(env, wrapper->canvas, snapshot_fields.canvas_stretch_x, 0);
+		(*env)->SetFloatField(env, wrapper->canvas, snapshot_fields.canvas_stretch_y, 0);
+		(*env)->SetLongField(env, wrapper->canvas, snapshot_fields.canvas_snapshot, _INTPTR(content));
 		/* AOSP: the view records into a canvas of its own size (Canvas.getWidth()/getHeight()) */
-		_SET_INT_FIELD(wrapper->canvas, "width", wrapper->real_width);
-		_SET_INT_FIELD(wrapper->canvas, "height", wrapper->real_height);
-		_SET_BOOL_FIELD(wrapper->canvas, "drew_render_node", FALSE);
+		(*env)->SetIntField(env, wrapper->canvas, snapshot_fields.canvas_width, wrapper->real_width);
+		(*env)->SetIntField(env, wrapper->canvas, snapshot_fields.canvas_height, wrapper->real_height);
+		(*env)->SetBooleanField(env, wrapper->canvas, snapshot_fields.canvas_drew_render_node, FALSE);
 		J__View__draw(env, wrapper->jobj, wrapper->canvas);
 		if ((*env)->ExceptionCheck(env)) {
 			(*env)->ExceptionDescribe(env);
@@ -477,17 +524,17 @@ static void wrapper_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
 			(*env)->ExceptionDescribe(env);
 			(*env)->ExceptionClear(env);
 		}
-		float stretch_x = _GET_FLOAT_FIELD(wrapper->canvas, "stretch_x");
-		float stretch_y = _GET_FLOAT_FIELD(wrapper->canvas, "stretch_y");
-		if (!wrapper->defers_render_nodes && _GET_BOOL_FIELD(wrapper->canvas, "drew_render_node")) {
+		float stretch_x = (*env)->GetFloatField(env, wrapper->canvas, snapshot_fields.canvas_stretch_x);
+		float stretch_y = (*env)->GetFloatField(env, wrapper->canvas, snapshot_fields.canvas_stretch_y);
+		if (!wrapper->defers_render_nodes && (*env)->GetBooleanField(env, wrapper->canvas, snapshot_fields.canvas_drew_render_node)) {
 			/* from the next frame on; this one may show a render node that was recorded again after it was drawn */
 			wrapper->defers_render_nodes = TRUE;
-			_SET_BOOL_FIELD(wrapper->canvas, "defer_render_nodes", TRUE);
+			(*env)->SetBooleanField(env, wrapper->canvas, snapshot_fields.canvas_defer_render_nodes, TRUE);
 			gtk_widget_queue_draw(widget);
 		}
 		if (content != snapshot) {
 			GskRenderNode *node = gtk_snapshot_free_to_node(content);
-			jobject deferred_children = wrapper->defers_render_nodes ? _GET_OBJ_FIELD(wrapper->canvas, "deferred_children", "Landroid/view/RenderNode;") : NULL;
+			jobject deferred_children = wrapper->defers_render_nodes ? (*env)->GetObjectField(env, wrapper->canvas, snapshot_fields.canvas_deferred_children) : NULL;
 			if (node && deferred_children)
 				node = _PTR(J__RenderNode__resolveDeferredChildren(env, deferred_children, _INTPTR(node)));
 			if (deferred_children)

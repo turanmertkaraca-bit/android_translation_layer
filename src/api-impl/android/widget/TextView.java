@@ -84,6 +84,7 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
 	/* AOSP: opaque black until a color is set; the color for the current drawable state is mCurTextColor */
 	private ColorStateList colors = ColorStateList.valueOf(0xFF000000);
 	private int mCurTextColor = 0xFF000000;
+	private boolean mTextColorApplied;
 	private CharSequence text = "";
 	private TextPaint paint = new TextPaint();
 	private Typeface typeface;
@@ -767,15 +768,25 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
 		setRawTextSize(TypedValue.applyDimension(unit, size, r.getDisplayMetrics()), shouldRequestLayout);
 	}
 
-	/* AOSP skips this when the paint already has the size; here the label's size is independent of the
-	 * paint's initial one, so it is always passed on */
+	private float mLastNativeTextSize = Float.NaN;
+
+	/* AOSP skips this when the paint already has the size; the first call is always passed on because the
+	 * label's size is independent of the paint's initial one */
+	protected void applyNativeTextSize(float size) {
+		if (size == mLastNativeTextSize)
+			return;
+		mLastNativeTextSize = size;
+		gtk(() -> native_setTextSize(size));
+	}
+
 	private void setRawTextSize(float size, boolean shouldRequestLayout) {
+		boolean changed = size != getPaint().getTextSize();
 		getPaint().setTextSize(size);
 		applyNativeTextSize(size);
 		if (getPaint().getLetterSpacing() != 0)
 			applyNativeLetterSpacing(); // in pixels, so it follows the size
 
-		if (shouldRequestLayout) {
+		if (shouldRequestLayout && changed) {
 			requestLayout();
 			invalidate();
 		}
@@ -796,9 +807,6 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
 
 	/* the GtkLabel takes the size as an absolute Pango size in pixels; Button, CheckBox, CompoundButton and
 	 * RadioButton (native widgets with their own text size) ignore it, EditText sets it on its GtkText */
-	protected void applyNativeTextSize(float size) {
-		gtk(() -> native_setTextSize(size));
-	}
 	private native void native_setTextSize(float size);
 	private native void native_setPaintFlags(int flags);
 
@@ -818,8 +826,12 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
 	private void updateTextColors() {
 		final int color = colors.getColorForState(getDrawableState(), 0);
 		final boolean changed = color != mCurTextColor;
+		final boolean apply = changed || !mTextColorApplied;
 		mCurTextColor = color;
-		gtk(() -> native_setTextColor(color));
+		mTextColorApplied = true;
+		/* the native CSS provider cache also skips a repeated color; the first call must always reach it */
+		if (apply)
+			gtk(() -> native_setTextColor(color));
 		if (changed)
 			invalidate();
 	}
@@ -848,6 +860,8 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
 	}
 
 	public void setTypeface(Typeface tf) {
+		if (typeface == tf)
+			return;
 		typeface = tf;
 		paint.setTypeface(tf);
 		gtk(() -> native_setTypeface(widget, tf));
