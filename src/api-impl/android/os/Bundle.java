@@ -58,9 +58,13 @@ public final class Bundle extends BaseBundle implements Cloneable, Parcelable {
 	/**
 	 * Constructs a new, empty Bundle.
 	 */
+	private static ClassLoader defaultClassLoader() {
+		return android.atl.ATLLoadedAppManager.getDefaultClassLoader(Bundle.class.getClassLoader());
+	}
+
 	public Bundle() {
 		super();
-		mClassLoader = getClass().getClassLoader();
+		mClassLoader = defaultClassLoader();
 	}
 
 	/**
@@ -83,7 +87,7 @@ public final class Bundle extends BaseBundle implements Cloneable, Parcelable {
 	 */
 	public Bundle(int capacity) {
 		mMap = new ArrayMap<String, Object>(capacity);
-		mClassLoader = getClass().getClassLoader();
+		mClassLoader = defaultClassLoader();
 	}
 
 	/**
@@ -115,7 +119,7 @@ public final class Bundle extends BaseBundle implements Cloneable, Parcelable {
 
 	public Bundle(PersistableBundle b) {
 		mMap = new ArrayMap<String, Object>(b.mMap);
-		mClassLoader = getClass().getClassLoader();
+		mClassLoader = defaultClassLoader();
 	}
 
 	/**

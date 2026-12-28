@@ -47,11 +47,14 @@ final class ATLOtherAppBinder implements IBinder {
 			return binder.transact(code, data, reply, flags);
 		synchronized (oneway) {
 			oneway.add(() -> {
+				Parcel ignoredReply = Parcel.obtain();
 				try {
-					binder.transact(code, data, null, flags);
+					binder.transact(code, data, ignoredReply, flags);
 				} catch (RemoteException | RuntimeException e) {
 					// AOSP Binder.execTransactInternal(): an exception of a oneway call only goes to the log
 					Slog.w(TAG, "Caught an exception from the binder stub implementation.", e);
+				} finally {
+					ignoredReply.recycle();
 				}
 			});
 			if (!dispatching) {

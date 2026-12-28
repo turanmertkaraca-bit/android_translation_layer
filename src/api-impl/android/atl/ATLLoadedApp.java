@@ -272,6 +272,12 @@ public final class ATLLoadedApp {
 		}
 	}
 
+	/* The primary application if it is already loaded, without triggering the load (safe from early
+	 * framework class initialization such as Bundle.EMPTY) */
+	public static ATLLoadedApp getLoadedPrimaryApplication() {
+		return primary_application;
+	}
+
 	/* The primary application, or null while this thread loads it (see primary_loading_thread) */
 	public static ATLLoadedApp getPrimaryApplicationIfLoaded() {
 		ATLLoadedApp app = primary_application;

@@ -197,15 +197,6 @@ int get_nio_buffer_size(JNIEnv *env, jobject buffer)
  * Specifically, gtk_widget_add_tick_callback will make sure the calls are made in the next
  * Update phase. */
 
-/* callbacks */
-static gboolean queue_set_text(GtkWidget *label, GdkFrameClock *frame_clock, gpointer str)
-{
-	gtk_label_set_text(GTK_LABEL(label), str);
-	/* we always call strdup so we always want to free */
-	free(str);
-	return G_SOURCE_REMOVE;
-}
-
 /* GTK must not be asked to lay out a widget from inside its own layout phase (measure/allocate
  * callbacks): that sets GDK_FRAME_CLOCK_PHASE_LAYOUT again and GTK retries the whole layout up to
  * four times per frame, warning "layout continuously requested". The same holds during snapshot.
@@ -252,6 +243,71 @@ static gboolean do_set_visible_idle(gpointer data)
 	return G_SOURCE_REMOVE;
 }
 
+struct pending_label_content {
+	gboolean markup;
+	char *text;
+};
+
+static void free_pending_label_content(gpointer data)
+{
+	struct pending_label_content *pending = data;
+	g_free(pending->text);
+	g_free(pending);
+}
+
+static gboolean apply_label_content_idle(gpointer data)
+{
+	GtkWidget *label = data;
+	struct pending_label_content *pending = g_object_get_data(G_OBJECT(label), "atl-label-content-pending");
+	if (pending) {
+		gboolean markup = pending->markup;
+		char *text = g_strdup(pending->text);
+		g_object_set_data_full(G_OBJECT(label), "atl-label-content-pending", NULL,
+		                       free_pending_label_content);
+		if (markup)
+			gtk_label_set_markup(GTK_LABEL(label), text);
+		else
+			gtk_label_set_text(GTK_LABEL(label), text);
+		g_free(text);
+	}
+	g_object_set_data(G_OBJECT(label), "atl-label-content-pending-id", NULL);
+	g_object_unref(label);
+	return G_SOURCE_REMOVE;
+}
+
+static void set_label_content(GtkLabel *label, const char *str, gboolean markup)
+{
+	if (!snapshot_in_progress && atl_layout_phase_depth == 0) {
+		guint id = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(label), "atl-label-content-pending-id"));
+		if (id) {
+			g_source_remove(id);
+			g_object_set_data(G_OBJECT(label), "atl-label-content-pending-id", NULL);
+		}
+		g_object_set_data_full(G_OBJECT(label), "atl-label-content-pending", NULL,
+		                       free_pending_label_content);
+		if (markup)
+			gtk_label_set_markup(label, str);
+		else
+			gtk_label_set_text(label, str);
+		return;
+	}
+	struct pending_label_content *pending = g_object_get_data(G_OBJECT(label), "atl-label-content-pending");
+	if (!pending) {
+		pending = g_new0(struct pending_label_content, 1);
+		g_object_set_data_full(G_OBJECT(label), "atl-label-content-pending", pending,
+		                       free_pending_label_content);
+	} else {
+		g_free(pending->text);
+	}
+	pending->markup = markup;
+	pending->text = g_strdup(str ? str : "");
+	if (!g_object_get_data(G_OBJECT(label), "atl-label-content-pending-id")) {
+		guint id = g_idle_add_full(G_PRIORITY_HIGH_IDLE + 10, apply_label_content_idle,
+		                           g_object_ref(label), NULL);
+		g_object_set_data(G_OBJECT(label), "atl-label-content-pending-id", GUINT_TO_POINTER(id));
+	}
+}
+
 /* Some functions call gtk_widget_queue_allocate or similar internally.
  * To prevent that from breaking the snapshotting process, when called at the wrong time,
  * we have to follow those functions with this pile of hacks that will unset the problematic flags. */
@@ -279,12 +335,12 @@ void atl_ensure_widget_snapshotability(GtkWidget *widget)
 
 void atl_safe_gtk_label_set_text(GtkLabel *label, const char *str)
 {
-	if (!snapshot_in_progress) {
-		gtk_label_set_text(label, str);
-	} else {
-		/* strdup since the string may not exist by the time the callback runs */
-		gtk_widget_add_tick_callback(GTK_WIDGET(label), queue_set_text, (gpointer)strdup(str), NULL);
-	}
+	set_label_content(label, str, FALSE);
+}
+
+void atl_safe_gtk_label_set_markup(GtkLabel *label, const char *markup)
+{
+	set_label_content(label, markup, TRUE);
 }
 
 void atl_safe_gtk_widget_set_visible(GtkWidget *widget, gboolean visible)

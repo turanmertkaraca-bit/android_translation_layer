@@ -67,6 +67,16 @@ public final class ATLLoadedAppManager {
 	/* The packages whose code shares this process: the primary app and every package loaded into it (Play
 	 * Services and their modules). ActivityManager's RunningAppProcessInfo.pkgList lists them like the packages
 	 * of a shared uid on AOSP, so Binder callers are not mistaken for the primary app alone. */
+	/* The class loader a Bundle/Parcel uses when the caller passes none (AOSP framework loader): ATL's
+	 * framework loader only sees api-impl.jar, so Parcelables of the app (JobScheduler bundles, etc.)
+	 * need the primary application's loader, which has the framework loader as its parent. */
+	public static ClassLoader getDefaultClassLoader(ClassLoader fallback) {
+		ATLLoadedApp app = ATLLoadedApp.getLoadedPrimaryApplication();
+		if (app != null && app.class_loader != null)
+			return app.class_loader;
+		return fallback;
+	}
+
 	public static String[] getPackagesInProcess() {
 		ArrayList<String> packages = new ArrayList<>();
 		packages.add(ATLLoadedApp.getPrimaryApplication().pkg.packageName);

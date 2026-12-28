@@ -2988,8 +2988,14 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 			try {
 				onMeasure(widthMeasureSpec, heightMeasureSpec);
 			} finally {
-				if (root)
+				if (root) {
 					sRootMeasureDepth--;
+					if (sRootMeasureDepth == 0 && sLayoutRequestedDuringMeasure) {
+						sLayoutRequestedDuringMeasure = false;
+						if (onMainThread() && gtkReady())
+							native_requestLayout(widget);
+					}
+				}
 			}
 			mPrivateFlags |= PFLAG_LAYOUT_REQUIRED;
 		}
@@ -2997,6 +3003,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 
 	/* the root of a window is being measured (AOSP: ViewRootImpl.measureHierarchy()) */
 	private static int sRootMeasureDepth;
+	/* A request made while the root is measured (measureHierarchy swallows it on AOSP; the next
+	 * traversal has to pick it up after the measure finishes) */
+	private static boolean sLayoutRequestedDuringMeasure;
 
 	public final int getMeasuredState() {
 		return (measuredWidth&MEASURED_STATE_MASK)
@@ -3368,8 +3377,12 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 	 * the view, and GTK is only asked to lay it out. A request while the root is measured starts no new
 	 * pass (ViewRootImpl.measureHierarchy()), one during the layout is handled after it */
 	public void requestLayout() {
-		if (sLayoutDepth > 0 && !sLayoutRequesters.contains(this))
-			sLayoutRequesters.add(this);
+		if (onMainThread()) {
+			if (sRootMeasureDepth > 0)
+				sLayoutRequestedDuringMeasure = true;
+			else if (sLayoutDepth > 0 && !sLayoutRequesters.contains(this))
+				sLayoutRequesters.add(this);
+		}
 		boolean rootRequest = (mPrivateFlags & PFLAG_FORCE_LAYOUT) == 0 || !(parent instanceof View);
 		mPrivateFlags |= PFLAG_FORCE_LAYOUT;
 		View view = this;

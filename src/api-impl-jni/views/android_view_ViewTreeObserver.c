@@ -62,11 +62,15 @@ static void on_global_layout_callback(GdkFrameClock *clock, jobject view_tree_ob
 static void on_pre_draw_callback(GdkFrameClock *clock, jobject view_tree_observer)
 {
 	JNIEnv *env = get_jni_env();
+	/* runs in GTK's paint phase: a listener's requestLayout/setVisibility/setLayoutParams must not
+	 * queue GTK layout directly from inside the frame clock phase */
+	atl_layout_phase_depth++;
 	J__ViewTreeObserver__dispatchOnPreDraw(env, view_tree_observer);
 	if ((*env)->ExceptionCheck(env)) {
 		(*env)->ExceptionDescribe(env);
 		(*env)->ExceptionClear(env);
 	}
+	atl_layout_phase_depth--;
 }
 
 extern GtkWidget *window;

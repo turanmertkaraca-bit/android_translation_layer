@@ -422,7 +422,7 @@ public class Parcel {
 	/** As in android-14: a Bundle that cannot be read throws the unchecked BadParcelableException. */
 	public Bundle readBundle() {
 		try {
-			return readBundle(getClass().getClassLoader());
+			return readBundle(android.atl.ATLLoadedAppManager.getDefaultClassLoader(getClass().getClassLoader()));
 		} catch (ReflectiveOperationException e) {
 			throw new BadParcelableException(e);
 		}
@@ -479,7 +479,7 @@ public class Parcel {
 		if (className == null)
 			return null;
 		if (loader == null)
-			loader = Parcel.class.getClassLoader();
+			loader = android.atl.ATLLoadedAppManager.getDefaultClassLoader(Parcel.class.getClassLoader());
 		try {
 			Parcelable.Creator<?> creator = (Parcelable.Creator<?>)loader.loadClass(className).getField("CREATOR").get(null);
 			return (T)creator.createFromParcel(this);
@@ -509,7 +509,8 @@ public class Parcel {
 
 		Parcelable.Creator<?> creator;
 		try {
-			ClassLoader parcelableClassLoader = (loader == null ? getClass().getClassLoader() : loader);
+			ClassLoader parcelableClassLoader = (loader == null
+			        ? android.atl.ATLLoadedAppManager.getDefaultClassLoader(getClass().getClassLoader()) : loader);
 			Class<?> parcelableClass = Class.forName(name, false, parcelableClassLoader);
 			if (!Parcelable.class.isAssignableFrom(parcelableClass)) {
 				throw new BadParcelableException("Parcelable protocol requires subclassing from Parcelable on class " + name);
@@ -635,7 +636,8 @@ public class Parcel {
 
 	/** android-14 Parcel.readParcelable(ClassLoader, Class): the result must be of the requested type. */
 	public <T> T readParcelable(ClassLoader loader, Class<T> clazz) {
-		Parcelable p = readParcelable(loader != null ? loader : getClass().getClassLoader());
+		Parcelable p = readParcelable(loader != null ? loader
+		        : android.atl.ATLLoadedAppManager.getDefaultClassLoader(getClass().getClassLoader()));
 		if (p != null && !clazz.isInstance(p)) {
 			throw new BadParcelableException("Parcelable " + p.getClass().getName() + " is not a " + clazz.getName());
 		}

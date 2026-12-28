@@ -287,7 +287,7 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setMarkup(JNIEnv *en
 	if (!label)
 		return;
 	const char *markup = (*env)->GetStringUTFChars(env, markup_jstr, NULL);
-	gtk_label_set_markup(label, markup);
+	atl_safe_gtk_label_set_markup(label, markup);
 	(*env)->ReleaseStringUTFChars(env, markup_jstr, markup);
 
 	PangoAttrList *pango_attrs = pango_attr_list_new();
@@ -481,8 +481,8 @@ static void box_set_compound_drawable(GtkWidget *box, gboolean first, jobject dr
 			gtk_widget_insert_before(child, box, NULL);
 	}
 	compound_drawable_set(ATL_COMPOUND_DRAWABLE(child), drawable);
-	gtk_widget_set_visible(child, drawable != NULL);
-	gtk_widget_queue_resize(child);
+	atl_safe_gtk_widget_set_visible(child, drawable != NULL);
+	atl_safe_gtk_widget_queue_resize(child);
 }
 
 /* the box holds the label with at most one drawable before and one after it: left and right side by side,

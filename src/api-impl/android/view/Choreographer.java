@@ -74,7 +74,7 @@ public final class Choreographer {
 	// for jitter and hardware variations).  Regardless of this value, the animation
 	// and display loop is ultimately rate-limited by how fast new graphics buffers can
 	// be dequeued.
-	private static final long DEFAULT_FRAME_DELAY = 10;
+	private static final long DEFAULT_FRAME_DELAY = 16;
 	// The number of milliseconds between animation frames.
 	private static volatile long sFrameDelay = DEFAULT_FRAME_DELAY;
 	// Thread local storage for the choreographer.

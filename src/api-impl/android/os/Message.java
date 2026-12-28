@@ -527,7 +527,7 @@ public final class Message implements Parcelable {
 		arg1 = source.readInt();
 		arg2 = source.readInt();
 		if (source.readInt() != 0) {
-			obj = source.readParcelable(getClass().getClassLoader());
+			obj = source.readParcelable(android.atl.ATLLoadedAppManager.getDefaultClassLoader(getClass().getClassLoader()));
 		}
 		when = source.readLong();
 		data = source.readBundle();

@@ -911,6 +911,76 @@ JNIEXPORT void JNICALL Java_android_view_View_nativeSetOnClickListener(JNIEnv *e
 
 #define MATCH_PARENT              (-1)
 
+/* GTK's set_hexpand/set_halign/set_margin_* queue an allocate/resize on the WrapperWidget. Called from
+ * onMeasure/onLayout (every RecyclerView/ListView child attach calls applyLayoutParams()), that both
+ * re-enters GTK's layout phase and leaves the wrapper with NEEDS_ALLOCATE set when GTK snapshots it
+ * ("Trying to snapshot ... without a current allocation"). Apply them now, or coalesced in the next idle
+ * when we are inside a GTK layout/snapshot phase. */
+struct layout_params_pending {
+	gboolean hexpand;
+	gboolean vexpand;
+	gboolean gtk_places;
+	GtkAlign halign;
+	GtkAlign valign;
+	int left;
+	int top;
+	int right;
+	int bottom;
+};
+
+static void apply_layout_params_values(GtkWidget *widget, const struct layout_params_pending *values)
+{
+	gtk_widget_set_hexpand(widget, values->hexpand);
+	gtk_widget_set_vexpand(widget, values->vexpand);
+	gtk_widget_set_halign(widget, values->halign);
+	gtk_widget_set_valign(widget, values->valign);
+	if (values->gtk_places) {
+		gtk_widget_set_margin_start(widget, values->left);
+		gtk_widget_set_margin_top(widget, values->top);
+		gtk_widget_set_margin_end(widget, values->right);
+		gtk_widget_set_margin_bottom(widget, values->bottom);
+	}
+}
+
+static gboolean apply_layout_params_idle(gpointer data)
+{
+	GtkWidget *widget = data;
+	struct layout_params_pending *pending = g_object_get_data(G_OBJECT(widget), "atl-layout-params-pending");
+	if (pending) {
+		struct layout_params_pending values = *pending;
+		apply_layout_params_values(widget, &values);
+	}
+	g_object_set_data_full(G_OBJECT(widget), "atl-layout-params-pending", NULL, NULL);
+	g_object_set_data(G_OBJECT(widget), "atl-layout-params-pending-id", NULL);
+	g_object_unref(widget);
+	return G_SOURCE_REMOVE;
+}
+
+static void apply_layout_params_soon(GtkWidget *widget, const struct layout_params_pending *values)
+{
+	if (!snapshot_in_progress && atl_layout_phase_depth == 0) {
+		guint id = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(widget), "atl-layout-params-pending-id"));
+		if (id) {
+			g_source_remove(id);
+			g_object_set_data(G_OBJECT(widget), "atl-layout-params-pending-id", NULL);
+		}
+		g_object_set_data_full(G_OBJECT(widget), "atl-layout-params-pending", NULL, NULL);
+		apply_layout_params_values(widget, values);
+		return;
+	}
+	struct layout_params_pending *pending = g_object_get_data(G_OBJECT(widget), "atl-layout-params-pending");
+	if (!pending) {
+		pending = g_new(struct layout_params_pending, 1);
+		g_object_set_data_full(G_OBJECT(widget), "atl-layout-params-pending", pending, g_free);
+	}
+	*pending = *values;
+	if (!g_object_get_data(G_OBJECT(widget), "atl-layout-params-pending-id")) {
+		guint id = g_idle_add_full(G_PRIORITY_HIGH_IDLE + 10, apply_layout_params_idle,
+		                           g_object_ref(widget), NULL);
+		g_object_set_data(G_OBJECT(widget), "atl-layout-params-pending-id", GUINT_TO_POINTER(id));
+	}
+}
+
 JNIEXPORT void JNICALL Java_android_view_View_native_1setLayoutParams(JNIEnv *env, jobject this, jlong widget_ptr, jint width, jint height, jint gravity, jfloat weight,
                                                                       jint leftMargin, jint topMargin, jint rightMargin, jint bottomMargin)
 {
@@ -977,26 +1047,24 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1setLayoutParams(JNIEnv *en
 		valign = GTK_ALIGN_FILL;
 	}
 
-	gtk_widget_set_hexpand(widget, hexpand);
-	gtk_widget_set_vexpand(widget, vexpand);
-	gtk_widget_set_halign(widget, halign);
-	gtk_widget_set_valign(widget, valign);
-
-	// if parent is Java widget, it will handle the margins by itself
-	if (gtk_places) {
-		gtk_widget_set_margin_start(widget, leftMargin);
-		gtk_widget_set_margin_top(widget, topMargin);
-		gtk_widget_set_margin_end(widget, rightMargin);
-		gtk_widget_set_margin_bottom(widget, bottomMargin);
-	}
+	struct layout_params_pending values = {
+		.hexpand = hexpand,
+		.vexpand = vexpand,
+		.gtk_places = gtk_places,
+		.halign = halign,
+		.valign = valign,
+		.left = leftMargin,
+		.top = topMargin,
+		.right = rightMargin,
+		.bottom = bottomMargin,
+	};
+	apply_layout_params_soon(widget, &values);
 
 	GtkLayoutManager *layout_manager = gtk_widget_get_layout_manager(WRAPPER_WIDGET(widget)->child);
 	if (ATL_IS_ANDROID_LAYOUT(layout_manager))
 		android_layout_set_params(ATL_ANDROID_LAYOUT(layout_manager), width, height);
 
 	wrapper_widget_set_layout_params(WRAPPER_WIDGET(widget), width, height);
-
-	atl_ensure_widget_snapshotability(widget);
 }
 
 #pragma GCC diagnostic push
