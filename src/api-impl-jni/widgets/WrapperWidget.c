@@ -138,6 +138,7 @@ GtkSizeRequestMode wrapper_widget_get_request_mode(GtkWidget *widget)
 void wrapper_widget_measure(GtkWidget *widget, GtkOrientation orientation, int for_size, int *minimum, int *natural, int *minimum_baseline, int *natural_baseline)
 {
 	WrapperWidget *wrapper = WRAPPER_WIDGET(widget);
+	atl_layout_phase_depth++;
 	GtkOrientation opposite = orientation == GTK_ORIENTATION_HORIZONTAL ? GTK_ORIENTATION_VERTICAL : GTK_ORIENTATION_HORIZONTAL;
 	if (for_size >= 0 && !ATL_IS_ANDROID_LAYOUT(gtk_widget_get_layout_manager(wrapper->child))) {
 		/* the size comes from the layout and may be below the child's minimum; GTK would warn and measure for the minimum */
@@ -158,13 +159,13 @@ void wrapper_widget_measure(GtkWidget *widget, GtkOrientation orientation, int f
 	/* a baseline outside of the size is none (GTK warns about it) */
 	if (*minimum_baseline > *minimum || *natural_baseline > *natural)
 		*minimum_baseline = *natural_baseline = -1;
+	atl_layout_phase_depth--;
 }
-
-extern int snapshot_in_progress;
 
 void wrapper_widget_allocate(GtkWidget *widget, int width, int height, int baseline)
 {
 	WrapperWidget *wrapper = WRAPPER_WIDGET(widget);
+	atl_layout_phase_depth++;
 	if (!width && !height) {
 		width = wrapper->real_width;
 		height = wrapper->real_height;
@@ -231,6 +232,7 @@ void wrapper_widget_allocate(GtkWidget *widget, int width, int height, int basel
 	}
 	if (wrapper->background)
 		gtk_widget_size_allocate(wrapper->background, &allocation, baseline);
+	atl_layout_phase_depth--;
 }
 
 /* SkDrawShadowMetrics (Skia, android-14) */
@@ -588,6 +590,7 @@ void wrapper_widget_set_child(WrapperWidget *parent, GtkWidget *child) // TODO: 
 
 static guint queue_queue_redraw(GtkWidget *widget)
 {
+	g_object_set_data(G_OBJECT(widget), "atl-redraw-idle", NULL);
 	gtk_widget_queue_draw(widget);
 	g_object_unref(widget);
 	return G_SOURCE_REMOVE;
@@ -612,9 +615,10 @@ void wrapper_widget_set_animating(WrapperWidget *wrapper, gboolean animating)
 
 void wrapper_widget_queue_draw(WrapperWidget *wrapper)
 {
-	if (wrapper->have_custom_draw_method) {
+	if (wrapper->have_custom_draw_method && !g_object_get_data(G_OBJECT(wrapper), "atl-redraw-idle")) {
 		/* schedule the call to gtk_widget_queue_draw for a future event loop pass in case we're currently inside the snapshot */
-		/* GTK+ uses G_PRIORITY_HIGH_IDLE + 10 for resizing operations, and G_PRIORITY_HIGH_IDLE + 20 for redrawing operations. */
+		/* GTK+ uses G_PRIORITY_HIGH_IDLE + 10 for resizing operations, and G_PRIORITY_HIGH_IDLE + 20 for drawing operations. */
+		g_object_set_data(G_OBJECT(wrapper), "atl-redraw-idle", GINT_TO_POINTER(1));
 		g_idle_add_full(G_PRIORITY_HIGH_IDLE + 20, G_SOURCE_FUNC(queue_queue_redraw), g_object_ref(wrapper), NULL);
 	}
 

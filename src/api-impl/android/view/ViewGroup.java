@@ -224,7 +224,6 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
 			if (!native_hasAndroidLayout(widget))
 				child.applyLayoutParams(gtkParams);
 		});
-		requestLayout();
 		if (child.isDuplicateParentStateEnabled())
 			child.refreshDrawableState();
 		if (callOnViewAdded) {
@@ -647,11 +646,7 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
 	}
 
 	protected boolean addViewInLayout(View child, int index, LayoutParams params) {
-		if (detachedChildren.contains(child))
-			attachViewToParent(child, index, params);
-		else
-			addViewInternal(child, index, params, true);
-		return true;
+		return addViewInLayout(child, index, params, false);
 	}
 
 	protected boolean addViewInLayout(View child, int index, LayoutParams params, boolean preventRequestLayout) {

@@ -57,6 +57,8 @@ void atl_use_user_messages_locale(void);
 const char *atl_gtk_text(const char *msgid);
 char *atl_framework_string(JNIEnv *env, jobject context, const char *name);
 
+extern int snapshot_in_progress;
+extern int atl_layout_phase_depth;
 void atl_ensure_widget_snapshotability(GtkWidget *widget);
 void atl_safe_gtk_label_set_text(GtkLabel *label, const char *str);
 void atl_safe_gtk_widget_set_visible(GtkWidget *widget, gboolean visible);

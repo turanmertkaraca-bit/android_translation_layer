@@ -3368,7 +3368,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 	 * the view, and GTK is only asked to lay it out. A request while the root is measured starts no new
 	 * pass (ViewRootImpl.measureHierarchy()), one during the layout is handled after it */
 	public void requestLayout() {
-		if (sRootMeasureDepth == 0 && sLayoutDepth > 0 && parent instanceof View && !sLayoutRequesters.contains(this))
+		if (sLayoutDepth > 0 && !sLayoutRequesters.contains(this))
 			sLayoutRequesters.add(this);
 		boolean rootRequest = (mPrivateFlags & PFLAG_FORCE_LAYOUT) == 0 || !(parent instanceof View);
 		mPrivateFlags |= PFLAG_FORCE_LAYOUT;
@@ -3391,7 +3391,12 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 		}
 		if (!gtkReady())
 			return;
-		if (rootRequest && sRootMeasureDepth == 0)
+		/* AOSP's ViewRootImpl absorbs requests during measure (measureHierarchy) and during layout
+		 * (mLayoutRequesters, replayed after the pass); never queue a GTK layout from inside the
+		 * running pass, or GTK retries the same frame forever. */
+		if (sLayoutDepth > 0 || sRootMeasureDepth > 0)
+			return;
+		if (rootRequest)
 			native_requestLayout(widget);
 		else
 			native_queueAllocate(widget);

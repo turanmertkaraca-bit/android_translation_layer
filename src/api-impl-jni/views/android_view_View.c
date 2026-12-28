@@ -865,8 +865,12 @@ void _setOnTouchListener(JNIEnv *env, jobject this, GtkWidget *widget)
 		g_object_set_data(G_OBJECT(widget), "on_intercept_touch_listener", controller);
 	}
 
-	if (!wrapper->needs_allocation && (wrapper->real_width || wrapper->real_height))
-		gtk_widget_size_allocate(GTK_WIDGET(wrapper), &(GtkAllocation){.x = 0, .y = 0, .width = wrapper->real_width, .height = wrapper->real_height}, 0);
+	if (!wrapper->needs_allocation && (wrapper->real_width || wrapper->real_height)) {
+		if (snapshot_in_progress || atl_layout_phase_depth > 0)
+			atl_safe_gtk_widget_queue_allocate(GTK_WIDGET(wrapper));
+		else
+			gtk_widget_size_allocate(GTK_WIDGET(wrapper), &(GtkAllocation){.x = 0, .y = 0, .width = wrapper->real_width, .height = wrapper->real_height}, 0);
+	}
 
 	wrapper->needs_allocation = true;
 	gtk_widget_set_overflow(GTK_WIDGET(wrapper), GTK_OVERFLOW_HIDDEN);
@@ -1184,7 +1188,7 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1layout(JNIEnv *env, jobjec
 		wrapper->real_width = width;
 		wrapper->real_height = height;
 		if (!wrapper->needs_allocation)
-			gtk_widget_queue_allocate(widget);
+			atl_safe_gtk_widget_queue_allocate(widget);
 	}
 	if (wrapper->needs_allocation) {
 		allocation.width = width;

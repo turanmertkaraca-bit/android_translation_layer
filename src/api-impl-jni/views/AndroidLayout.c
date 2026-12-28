@@ -35,17 +35,18 @@ static void android_layout_measure(GtkLayoutManager *layout_manager, GtkWidget *
 	AndroidLayout *layout = ATL_ANDROID_LAYOUT(layout_manager);
 	JNIEnv *env = get_jni_env();
 
+	*minimum = *natural = 0;
+	*minimum_baseline = *natural_baseline = -1;
+
 	/* if we're inside a shanpshot, this must be getting called purely to make Gtk call gtk_widget_clear_resize_queued */
 	if (snapshot_in_progress)
 		return;
 
 	jobject view = get_view(env, widget);
-	if (!view) {
-		*minimum = *natural = 0;
-		*minimum_baseline = *natural_baseline = -1;
+	if (!view)
 		return;
-	}
 
+	atl_layout_phase_depth++;
 	// If the parent widget is also an AndroidLayout, the measurement will already have happened in Java.
 	// The same holds for the child of a ScrollView (in its GtkViewport): ScrollView.onMeasure() measures it,
 	// with fillViewport a second time at the height of the viewport, which must not be measured over again
@@ -82,6 +83,7 @@ static void android_layout_measure(GtkLayoutManager *layout_manager, GtkWidget *
 
 	*minimum_baseline = -1;
 	*natural_baseline = -1;
+	atl_layout_phase_depth--;
 	(*env)->DeleteLocalRef(env, view);
 }
 
@@ -101,11 +103,13 @@ static void android_layout_allocate(GtkLayoutManager *layout_manager, GtkWidget 
 	jobject view = get_view(env, widget);
 	if (!view)
 		return;
+	atl_layout_phase_depth++;
 	J__View__layoutInternal(env, view, width, height);
 	if ((*env)->ExceptionCheck(env)) {
 		(*env)->ExceptionDescribe(env);
 		(*env)->ExceptionClear(env);
 	}
+	atl_layout_phase_depth--;
 	(*env)->DeleteLocalRef(env, view);
 }
 
@@ -156,7 +160,12 @@ void widget_set_needs_allocation(GtkWidget *widget)
 		/* set before allocating: the allocation runs View.onLayout(), which may come back here
 		 * (setBackgroundColor() in onLayout(): Amaze GestureExclusionView) */
 		layout->needs_allocation = true;
-		if (layout->real_width || layout->real_height)
+		if (layout->real_width || layout->real_height) {
+			if (snapshot_in_progress || atl_layout_phase_depth > 0) {
+				atl_safe_gtk_widget_queue_allocate(widget);
+				return;
+			}
 			gtk_widget_size_allocate(widget, &(GtkAllocation){.x = 0, .y = 0, .width = layout->real_width, .height = layout->real_height}, 0);
+		}
 	}
 }

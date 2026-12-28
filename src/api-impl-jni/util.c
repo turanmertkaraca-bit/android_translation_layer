@@ -206,15 +206,49 @@ static gboolean queue_set_text(GtkWidget *label, GdkFrameClock *frame_clock, gpo
 	return G_SOURCE_REMOVE;
 }
 
-static gboolean queue_queue_allocate(GtkWidget *widget, GdkFrameClock *frame_clock, gpointer user_data)
+/* GTK must not be asked to lay out a widget from inside its own layout phase (measure/allocate
+ * callbacks): that sets GDK_FRAME_CLOCK_PHASE_LAYOUT again and GTK retries the whole layout up to
+ * four times per frame, warning "layout continuously requested". The same holds during snapshot.
+ * Android's layout requests during measure/layout are coalesced with the running pass instead. */
+int atl_layout_phase_depth = 0;
+
+static gboolean do_deferred_layout(gpointer data)
 {
-	gtk_widget_queue_allocate(widget);
+	GtkWidget *widget = data;
+	int pending = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "atl-layout-pending"));
+	g_object_set_data(G_OBJECT(widget), "atl-layout-pending", NULL);
+	g_object_set_data(G_OBJECT(widget), "atl-layout-pending-id", NULL);
+	if (pending >= 2)
+		gtk_widget_queue_resize(widget);
+	else if (pending == 1)
+		gtk_widget_queue_allocate(widget);
+	g_object_unref(widget);
 	return G_SOURCE_REMOVE;
 }
 
-static gboolean queue_queue_resize(GtkWidget *widget, GdkFrameClock *frame_clock, gpointer user_data)
+static void defer_layout(GtkWidget *widget, int request)
 {
-	gtk_widget_queue_resize(widget);
+	/* resize (2) subsumes allocate (1) */
+	int pending = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "atl-layout-pending"));
+	if (request > pending) {
+		g_object_set_data(G_OBJECT(widget), "atl-layout-pending", GINT_TO_POINTER(request));
+		pending = request;
+	}
+	if (pending == request && !g_object_get_data(G_OBJECT(widget), "atl-layout-pending-id")) {
+		guint id = g_idle_add_full(G_PRIORITY_HIGH_IDLE + 10, do_deferred_layout,
+		                           g_object_ref(widget), NULL);
+		g_object_set_data(G_OBJECT(widget), "atl-layout-pending-id", GUINT_TO_POINTER(id));
+	}
+}
+
+static gboolean do_set_visible_idle(gpointer data)
+{
+	GtkWidget *widget = data;
+	gboolean visible = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "atl-visible-pending")) == 2;
+	g_object_set_data(G_OBJECT(widget), "atl-visible-pending", NULL);
+	g_object_set_data(G_OBJECT(widget), "atl-visible-pending-id", NULL);
+	gtk_widget_set_visible(widget, visible);
+	g_object_unref(widget);
 	return G_SOURCE_REMOVE;
 }
 
@@ -255,29 +289,38 @@ void atl_safe_gtk_label_set_text(GtkLabel *label, const char *str)
 
 void atl_safe_gtk_widget_set_visible(GtkWidget *widget, gboolean visible)
 {
-	gtk_widget_set_visible(widget, visible);
-	GtkWidget *parent = gtk_widget_get_parent(widget);
-	if (parent) {
-		atl_ensure_widget_snapshotability(parent);
+	if (!snapshot_in_progress && atl_layout_phase_depth == 0) {
+		gtk_widget_set_visible(widget, visible);
+		GtkWidget *parent = gtk_widget_get_parent(widget);
+		if (parent) {
+			atl_ensure_widget_snapshotability(parent);
+		}
+		return;
+	}
+	g_object_set_data(G_OBJECT(widget), "atl-visible-pending", GINT_TO_POINTER(visible ? 2 : 1));
+	if (!g_object_get_data(G_OBJECT(widget), "atl-visible-pending-id")) {
+		guint id = g_idle_add_full(G_PRIORITY_HIGH_IDLE + 10, do_set_visible_idle,
+		                           g_object_ref(widget), NULL);
+		g_object_set_data(G_OBJECT(widget), "atl-visible-pending-id", GUINT_TO_POINTER(id));
 	}
 }
 
 void atl_safe_gtk_widget_queue_allocate(GtkWidget *widget)
 {
-	if (!snapshot_in_progress) {
+	if (!snapshot_in_progress && atl_layout_phase_depth == 0) {
 		gtk_widget_queue_allocate(widget);
-	} else {
-		gtk_widget_add_tick_callback(widget, queue_queue_allocate, NULL, NULL);
+		return;
 	}
+	defer_layout(widget, 1);
 }
 
 void atl_safe_gtk_widget_queue_resize(GtkWidget *widget)
 {
-	if (!snapshot_in_progress) {
+	if (!snapshot_in_progress && atl_layout_phase_depth == 0) {
 		gtk_widget_queue_resize(widget);
-	} else {
-		gtk_widget_add_tick_callback(widget, queue_queue_resize, NULL, NULL);
+		return;
 	}
+	defer_layout(widget, 2);
 }
 
 static gboolean unref_idle(gpointer object)

@@ -4,14 +4,59 @@
 #include "../util.h"
 #include "../generated_headers/android_view_ViewTreeObserver.h"
 
-static void on_global_layout_callback(GdkFrameClock *clock, jobject view_tree_observer)
+/* GTK emits "layout" up to four times in a row while the phase stays requested; dispatching the
+ * listeners from inside that signal lets a listener's requestLayout() re-arm the same frame (the
+ * "layout continuously requested" loop). Like AOSP's ViewRootImpl after a traversal, dispatch them
+ * once from the main loop after GTK's layout phase has returned. */
+struct pending_global_layout {
+	gpointer key;
+	jobject observer;
+	guint idle_id;
+};
+
+static GHashTable *pending_global_layouts;
+
+static void cancel_pending_global_layout(gpointer key)
 {
+	if (!pending_global_layouts)
+		return;
+	struct pending_global_layout *pending = g_hash_table_lookup(pending_global_layouts, key);
+	if (!pending)
+		return;
+	g_hash_table_remove(pending_global_layouts, key);
+	g_source_remove(pending->idle_id);
 	JNIEnv *env = get_jni_env();
-	J__ViewTreeObserver__dispatchOnGlobalLayout(env, view_tree_observer);
+	(*env)->DeleteGlobalRef(env, pending->observer);
+	g_free(pending);
+}
+
+static gboolean dispatch_global_layout_idle(gpointer data)
+{
+	struct pending_global_layout *pending = data;
+	g_hash_table_remove(pending_global_layouts, pending->key);
+	JNIEnv *env = get_jni_env();
+	J__ViewTreeObserver__dispatchOnGlobalLayout(env, pending->observer);
 	if ((*env)->ExceptionCheck(env)) {
 		(*env)->ExceptionDescribe(env);
 		(*env)->ExceptionClear(env);
 	}
+	(*env)->DeleteGlobalRef(env, pending->observer);
+	g_free(pending);
+	return G_SOURCE_REMOVE;
+}
+
+static void on_global_layout_callback(GdkFrameClock *clock, jobject view_tree_observer)
+{
+	if (!pending_global_layouts)
+		pending_global_layouts = g_hash_table_new(g_direct_hash, g_direct_equal);
+	if (g_hash_table_contains(pending_global_layouts, (gpointer)view_tree_observer))
+		return;
+	JNIEnv *env = get_jni_env();
+	struct pending_global_layout *pending = g_new0(struct pending_global_layout, 1);
+	pending->key = (gpointer)view_tree_observer;
+	pending->observer = (*env)->NewGlobalRef(env, view_tree_observer);
+	g_hash_table_insert(pending_global_layouts, pending->key, pending);
+	pending->idle_id = g_idle_add_full(G_PRIORITY_HIGH_IDLE + 20, dispatch_global_layout_idle, pending, NULL);
 }
 
 static void on_pre_draw_callback(GdkFrameClock *clock, jobject view_tree_observer)
@@ -40,6 +85,7 @@ struct deferred_hook {
 
 static void release_observer(gpointer observer, GClosure *closure)
 {
+	cancel_pending_global_layout(observer);
 	JNIEnv *env = get_jni_env();
 	_UNREF(observer);
 }
