@@ -1450,6 +1450,7 @@ srcs = [
 	'android/provider/DocumentsContract.java',
 	'android/provider/DocumentsProvider.java',
 	'android/provider/MediaStore.java',
+	'android/provider/SearchRecentSuggestions.java',
 	'android/provider/Settings.java',
 	'android/provider/SyncStateContract.java',
 	'android/provider/Telephony.java',
