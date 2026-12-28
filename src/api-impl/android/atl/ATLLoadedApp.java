@@ -65,6 +65,9 @@ public final class ATLLoadedApp {
 	public final int effective_sdk_compat;
 	private final Object init_lock;
 	private final HashMap<String, ServiceRecord> running_services;
+	/* startOrBindService() calls that are posted to the main looper and have not run yet: they keep the process
+	 * alive until the service is created (or starting it failed) */
+	private int pending_service_work = 0;
 	/* connections bound without BIND_AUTO_CREATE to a service that is not running (ActiveServices keeps
 	 * their bindings and connects them once the service is brought up by someone else) */
 	private final HashMap<String, HashMap<ServiceConnection, Integer>> pending_bindings = new HashMap<>();
@@ -611,6 +614,32 @@ public final class ATLLoadedApp {
 		}
 	}
 
+	public boolean hasPendingServiceWork() {
+		synchronized (running_services) {
+			return pending_service_work > 0;
+		}
+	}
+
+	/* whether this process still has work that keeps it alive without a window: services (of any package loaded
+	 * into the process), pending service starts/binds, scheduled jobs or alarms */
+	public boolean hasBackgroundWork() {
+		return hasRunningServices() || hasPendingServiceWork() || ATLLoadedAppManager.hasBackgroundWorkInProcess();
+	}
+
+	private void beginServiceWork() {
+		synchronized (running_services) {
+			pending_service_work++;
+		}
+		ATLLoadedAppManager.updateBackgroundWork();
+	}
+
+	private void finishServiceWork() {
+		synchronized (running_services) {
+			pending_service_work--;
+		}
+		ATLLoadedAppManager.updateBackgroundWork();
+	}
+
 	public synchronized PackageManager getPackageManager() {
 		if (package_manager == null) {
 			final String packageName = pkg.packageName;
@@ -692,7 +721,8 @@ public final class ATLLoadedApp {
 			}
 		}
 
-		new Handler(Looper.getMainLooper()).post(new Runnable() {
+		beginServiceWork();
+		Runnable start = new Runnable() {
 			@Override
 			public void run() {
 				try {
@@ -775,9 +805,18 @@ public final class ATLLoadedApp {
 					}
 				} catch (ReflectiveOperationException | PackageManager.NameNotFoundException e) {
 					Slog.e(TAG, "startService: failed to start service " + className, e);
+				} finally {
+					finishServiceWork();
 				}
 			}
-		});
+		};
+		boolean posted = false;
+		try {
+			posted = new Handler(Looper.getMainLooper()).post(start);
+		} finally {
+			if (!posted)
+				finishServiceWork();
+		}
 
 		return component;
 	}
@@ -798,13 +837,17 @@ public final class ATLLoadedApp {
 					running_services.remove(className);
 				}
 				Slog.i(TAG, "destroying service " + className);
-				r.service.atl_destroy();
-				boolean none;
-				synchronized (running_services) {
-					none = running_services.isEmpty();
+				try {
+					r.service.atl_destroy();
+				} finally {
+					ATLLoadedAppManager.updateBackgroundWork();
+					boolean none;
+					synchronized (running_services) {
+						none = running_services.isEmpty();
+					}
+					if (none)
+						ATLProcess.onServicesGone();
 				}
-				if (none)
-					ATLProcess.onServicesGone();
 			}
 		});
 	}

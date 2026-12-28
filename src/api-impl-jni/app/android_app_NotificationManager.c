@@ -1,4 +1,3 @@
-#include <gio/gdesktopappinfo.h>
 #include <gtk/gtk.h>
 
 #include "../defines.h"
@@ -149,6 +148,38 @@ static void own_flatpak_name(GDBusConnection *connection)
 	g_bus_own_name_on_connection(connection, flatpak_id, G_BUS_NAME_OWNER_FLAGS_ALLOW_REPLACEMENT, NULL, NULL, NULL, NULL);
 }
 
+/* GLib's direct freedesktop backend activates the notification actions in this process, to the GAction group of
+ * the GApplication under the action's own name, so the action targets keep their (sis) parameter. The portal
+ * backend gives the notification a portal-side identity (APK Starter, not the app) and only reports action names,
+ * which some environments (Phosh) send as "default" or detailed keys; keep it only when explicitly asked for. */
+static gboolean portal_notifications_enabled(void)
+{
+	return g_strcmp0(g_getenv("GNOTIFICATION_BACKEND"), "portal") == 0;
+}
+
+static void setup_notification_backend(GApplication *app)
+{
+	const char *override = g_getenv("ATL_NOTIFICATION_BACKEND");
+	if (override && *override)
+		g_setenv("GNOTIFICATION_BACKEND", override, TRUE);
+	else
+		g_setenv("GNOTIFICATION_BACKEND", "freedesktop", FALSE);
+
+	if (!portal_notifications_enabled())
+		return;
+	GDBusConnection *bus = NULL;
+	if (app && g_application_get_is_registered(app))
+		bus = g_application_get_dbus_connection(app);
+	if (!bus)
+		bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
+	if (!bus)
+		return;
+	g_dbus_connection_signal_subscribe(bus, "org.freedesktop.portal.Desktop", "org.freedesktop.portal.Notification",
+	                                   "ActionInvoked", "/org/freedesktop/portal/desktop", NULL,
+	                                   G_DBUS_SIGNAL_FLAGS_NONE, portal_action_invoked, NULL, NULL);
+	own_flatpak_name(bus);
+}
+
 static gboolean send_notifcation_func(GSource *send_notifcation_timer, GSourceFunc callback, gpointer user_data)
 {
 	GApplication *app = g_application_get_default();
@@ -196,27 +227,12 @@ static void queue_notification(const char *key, GNotification *notification)
 		send_notifcation_timer = g_source_new(&send_notifcation_funcs, sizeof(GSource));
 		g_source_attach(send_notifcation_timer, NULL);
 		GApplication *app = g_application_get_default();
-		static const GActionEntry entries[] = {{"notification", notification_action_activate, NOTIFICATION_ACTION_TYPE}};
-		g_action_map_add_action_entries(G_ACTION_MAP(app), entries, G_N_ELEMENTS(entries), NULL);
-		gchar *desktop_id = g_strdup_printf("%s.desktop", g_application_get_application_id(app));
-		GDesktopAppInfo *info = g_desktop_app_info_new(desktop_id);
-		/* Some desktop environments don't allow XDG-portal notifications without a desktop file.
-		   There is no public API to force a specific backend, so we have to set the environment variable.
-		   The GNOTIFICATION_BACKEND variable will be read by GIO the first time the notification backend is used.
-		   This method should be future proof unless the freedesktop backend is removed. */
-		if (g_file_test("/.flatpak-info", G_FILE_TEST_EXISTS)) {
-			/* in a Flatpak only the portal may show notifications: GIO picks it */
-			GDBusConnection *bus = g_application_get_dbus_connection(app) ?: g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
-			g_dbus_connection_signal_subscribe(bus, "org.freedesktop.portal.Desktop", "org.freedesktop.portal.Notification",
-			                                   "ActionInvoked", "/org/freedesktop/portal/desktop", NULL,
-			                                   G_DBUS_SIGNAL_FLAGS_NONE, portal_action_invoked, NULL, NULL);
-			own_flatpak_name(bus);
-		} else if (!info) {
-			setenv("GNOTIFICATION_BACKEND", "freedesktop", 0);
+		if (app) {
+			static const GActionEntry entries[] = {{"notification", notification_action_activate, NOTIFICATION_ACTION_TYPE}};
+			g_action_map_add_action_entries(G_ACTION_MAP(app), entries, G_N_ELEMENTS(entries), NULL);
 		}
-		if (info)
-			g_object_unref(info);
-		g_free(desktop_id);
+		/* before the first notification is sent: GIO picks the backend on first use */
+		setup_notification_backend(app);
 		posted_notifications = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 		/* also when the app ends with System.exit() */
 		atexit(remove_app_notifications);
@@ -229,6 +245,43 @@ static void queue_notification(const char *key, GNotification *notification)
 	g_mutex_unlock(&pending_notifications_mutex);
 	if (g_source_get_ready_time(send_notifcation_timer) == -1)
 		g_source_set_ready_time(send_notifcation_timer, 0); // immediately
+}
+
+typedef struct {
+	char *key;
+	GNotification *notification;
+} QueuedNotification;
+
+static void queued_notification_free(gpointer data)
+{
+	QueuedNotification *queued = data;
+	g_free(queued->key);
+	if (queued->notification)
+		g_object_unref(queued->notification);
+	g_free(queued);
+}
+
+static gboolean queue_notification_main(gpointer data)
+{
+	QueuedNotification *queued = data;
+	queue_notification(queued->key, queued->notification);
+	queued->notification = NULL; // the pending_notifications table owns it now
+	return G_SOURCE_REMOVE;
+}
+
+/* queue_notification() touches the GApplication, its actions and the main-context timer: run it on the GLib main
+ * context (JNI workers call the notification natives on arbitrary threads), copying the key and keeping ownership
+ * of the notification until it gets there */
+static void queue_notification_on_main(const char *key, GNotification *notification)
+{
+	if (g_main_context_is_owner(NULL)) {
+		queue_notification(key, notification);
+		return;
+	}
+	QueuedNotification *queued = g_new(QueuedNotification, 1);
+	queued->key = g_strdup(key);
+	queued->notification = notification;
+	g_main_context_invoke_full(NULL, G_PRIORITY_DEFAULT, queue_notification_main, queued, queued_notification_free);
 }
 
 JNIEXPORT jlong JNICALL Java_android_app_NotificationManager_nativeInitBuilder(JNIEnv *env, jobject this)
@@ -271,31 +324,36 @@ JNIEXPORT void JNICALL Java_android_app_NotificationManager_nativeShowNotificati
 	}
 	if (icon_jstr) {
 		const char *icon_path = (*env)->GetStringUTFChars(env, icon_jstr, NULL);
-		extract_from_apk(icon_path, icon_path);
-		char *icon_path_full = g_strdup_printf("%s/%s", get_app_data_dir(), icon_path);
-		GMappedFile *icon_file = g_mapped_file_new(icon_path_full, FALSE, NULL);
-		if (icon_file) {
-			GBytes *icon_bytes = g_mapped_file_get_bytes(icon_file);
-			GIcon *icon = g_bytes_icon_new(icon_bytes);
-			g_notification_set_icon(notification, icon);
-			g_object_unref(icon);
-			g_bytes_unref(icon_bytes);
-			g_mapped_file_unref(icon_file);
+		if (icon_path && *icon_path) {
+			extract_from_apk(icon_path, icon_path);
+			if ((*env)->ExceptionCheck(env)) {
+				(*env)->ExceptionDescribe(env);
+				(*env)->ExceptionClear(env);
+			}
+			char *icon_path_full = g_build_filename(get_app_data_dir(), icon_path, NULL);
+			/* GLib's freedesktop backend ignores GBytesIcon; a GFileIcon becomes the image-path hint */
+			if (g_file_test(icon_path_full, G_FILE_TEST_IS_REGULAR)) {
+				GFile *icon_file = g_file_new_for_path(icon_path_full);
+				GIcon *icon = g_file_icon_new(icon_file);
+				g_notification_set_icon(notification, icon);
+				g_object_unref(icon);
+				g_object_unref(icon_file);
+			}
+			g_free(icon_path_full);
 		}
-		g_free(icon_path_full);
 		(*env)->ReleaseStringUTFChars(env, icon_jstr, icon_path);
 	}
 	const char *key = (*env)->GetStringUTFChars(env, key_jstr, NULL);
 	if (has_content_intent)
 		g_notification_set_default_action_and_target_value(notification, "app.notification", notification_target(key, -1));
-	queue_notification(key, notification);
+	queue_notification_on_main(key, notification);
 	(*env)->ReleaseStringUTFChars(env, key_jstr, key);
 }
 
 JNIEXPORT void JNICALL Java_android_app_NotificationManager_nativeCancel(JNIEnv *env, jobject this, jstring key_jstr)
 {
 	const char *key = (*env)->GetStringUTFChars(env, key_jstr, NULL);
-	queue_notification(key, NULL);
+	queue_notification_on_main(key, NULL);
 	(*env)->ReleaseStringUTFChars(env, key_jstr, key);
 }
 
@@ -309,17 +367,36 @@ static void remove_app_notification(gpointer key, gpointer value, gpointer user_
 void remove_app_notifications(void)
 {
 	GApplication *app = g_application_get_default();
-	if (!posted_notifications || !app)
+	if (!app)
 		return;
 	g_mutex_lock(&pending_notifications_mutex);
+	if (!posted_notifications || !pending_notifications) {
+		g_mutex_unlock(&pending_notifications_mutex);
+		return;
+	}
+	gboolean had_work = g_hash_table_size(pending_notifications) > 0 || g_hash_table_size(posted_notifications) > 0;
 	g_hash_table_remove_all(pending_notifications);
 	g_hash_table_foreach(posted_notifications, remove_app_notification, app);
 	g_hash_table_remove_all(posted_notifications);
 	g_mutex_unlock(&pending_notifications_mutex);
-	/* the withdrawals are D-Bus calls: send them before the process ends */
-	GDBusConnection *bus = g_application_get_dbus_connection(app) ?: g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
-	if (bus)
+	if (!had_work)
+		return;
+	/* the withdrawals are D-Bus calls: send them before the process ends. After g_application_run() returned the
+	 * application is unregistered and has no connection any more; g_application_get_dbus_connection() would warn
+	 * and the notifications would stay */
+	GDBusConnection *bus = NULL;
+	gboolean own_bus = FALSE;
+	if (g_application_get_is_registered(app))
+		bus = g_application_get_dbus_connection(app);
+	if (!bus) {
+		bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
+		own_bus = TRUE;
+	}
+	if (bus) {
 		g_dbus_connection_flush_sync(bus, NULL, NULL);
+		if (own_bus)
+			g_object_unref(bus);
+	}
 }
 
 static MediaPlayer2 *mpris = NULL;

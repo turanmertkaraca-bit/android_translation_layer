@@ -56,6 +56,13 @@ extern "C" {
  */
 JNIEXPORT void JNICALL Java_android_app_Service_nativeSetForegroundServices
   (JNIEnv *, jclass, jint);
+/*
+ * Class:     android_app_Service
+ * Method:    nativeSetBackgroundWork
+ * Signature: (Z)V
+ */
+JNIEXPORT void JNICALL Java_android_app_Service_nativeSetBackgroundWork
+  (JNIEnv *, jclass, jboolean);
 
 #ifdef __cplusplus
 }

@@ -146,7 +146,7 @@ public class JobParameters implements Parcelable {
 		jobInfo.running = false;
 		if (jobInfo.workParams == this)
 			jobInfo.workParams = null;
-		JobScheduler.pendingJobs(namespace).remove(jobInfo.getId());
+		JobScheduler.removePendingJob(namespace, jobInfo.getId());
 	}
 
 	/* AOSP JobParameters: the URIs (at most 50) and authorities of the content changes that triggered the job,

@@ -1,7 +1,12 @@
 package android.atl;
 
 import android.annotation.Nullable;
+import android.app.AlarmManager;
+import android.app.Service;
+import android.app.job.JobScheduler;
 import android.content.pm.PackageParser;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.DisplayMetrics;
 import android.util.Slog;
 import java.io.File;
@@ -120,6 +125,60 @@ public final class ATLLoadedAppManager {
 			}
 		}
 		return packages.toArray(new String[0]);
+	}
+
+	/* the primary app and every package loaded into this process; a snapshot so that the callers do not hold
+	 * load_lock while they ask the apps (which take their own service locks, and apps can be loaded meanwhile) */
+	private static ArrayList<ATLLoadedApp> appsInProcess() {
+		ArrayList<ATLLoadedApp> apps = new ArrayList<>();
+		ATLLoadedApp primary = ATLLoadedApp.getLoadedPrimaryApplication();
+		if (primary != null)
+			apps.add(primary);
+		synchronized (load_lock) {
+			for (ATLLoadedApp app : loaded_apps.values())
+				if (app != primary)
+					apps.add(app);
+		}
+		return apps;
+	}
+
+	public static boolean hasRunningServicesInProcess() {
+		for (ATLLoadedApp app : appsInProcess())
+			if (app.hasRunningServices())
+				return true;
+		return false;
+	}
+
+	public static boolean hasPendingServiceWorkInProcess() {
+		for (ATLLoadedApp app : appsInProcess())
+			if (app.hasPendingServiceWork())
+				return true;
+		return false;
+	}
+
+	public static boolean hasBackgroundWorkInProcess() {
+		if (ATLLoadedApp.getLoadedPrimaryApplication() == null)
+			return false;
+		return hasRunningServicesInProcess() || hasPendingServiceWorkInProcess()
+		    || JobScheduler.hasPendingJobs() || AlarmManager.hasPendingAlarms();
+	}
+
+	/* tells the native window whether the app still has work to finish after its window is closed, so that it
+	 * keeps the process (and hides the window instead of exiting) while there is some */
+	public static void updateBackgroundWork() {
+		if (ATLLoadedApp.getLoadedPrimaryApplication() == null)
+			return; // not in an app (e.g. a host test): no native window to tell
+		boolean hasWork = hasBackgroundWorkInProcess();
+		Service.nativeSetBackgroundWork(hasWork);
+		/* in a process of its own (android:process), no components left means the process ends (ATLProcess):
+		 * check once more on its main looper once background work (e.g. a job or alarm) may have ended */
+		if (!hasWork && ATLProcess.isSecondary())
+			new Handler(Looper.getMainLooper()).post(new Runnable() {
+				@Override
+				public void run() {
+					ATLProcess.onServicesGone();
+				}
+			});
 	}
 
 	@Nullable

@@ -1,5 +1,6 @@
 package android.app;
 
+import android.atl.ATLLoadedAppManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Parcelable;
@@ -32,16 +33,27 @@ public class AlarmManager {
 			if (old != null)
 				sHandler.removeCallbacks(old);
 		}
+		ATLLoadedAppManager.updateBackgroundWork();
 		sHandler.postDelayed(r, delay);
 	}
 
 	/* a one-shot alarm is gone once it went off */
 	private static void delivered(PendingIntent operation, Runnable r) {
+		boolean removed = false;
 		synchronized (sAlarms) {
 			if (sAlarms.get(operation) == r) {
 				sAlarms.remove(operation);
 				sClocks.remove(operation);
+				removed = true;
 			}
+		}
+		if (removed)
+			ATLLoadedAppManager.updateBackgroundWork();
+	}
+
+	public static boolean hasPendingAlarms() {
+		synchronized (sAlarms) {
+			return !sAlarms.isEmpty() || !sListenerAlarms.isEmpty();
 		}
 	}
 
@@ -56,12 +68,17 @@ public class AlarmManager {
 		Slog.i(TAG, "cancel(" + operation + ") called");
 		if (operation == null)
 			throw new NullPointerException("cancel() called with a null PendingIntent");
+		boolean changed = false;
 		synchronized (sAlarms) {
 			sClocks.remove(operation);
 			Runnable old = sAlarms.remove(operation);
-			if (old != null)
+			if (old != null) {
 				sHandler.removeCallbacks(old);
+				changed = true;
+			}
 		}
+		if (changed)
+			ATLLoadedAppManager.updateBackgroundWork();
 	}
 
 	/* AOSP AlarmManager.cancel(OnAlarmListener): null throws, an unknown listener is only logged */
@@ -69,14 +86,18 @@ public class AlarmManager {
 		Slog.i(TAG, "cancel(" + listener + ") called");
 		if (listener == null)
 			throw new NullPointerException("cancel() called with a null OnAlarmListener");
+		boolean changed;
 		synchronized (sAlarms) {
 			ListenerAlarm old = sListenerAlarms.remove(listener);
+			changed = old != null;
 			if (old == null) {
 				Slog.w(TAG, "Unrecognized alarm listener " + listener);
-				return;
+			} else {
+				old.handler.removeCallbacks(old);
 			}
-			old.handler.removeCallbacks(old);
 		}
+		if (changed)
+			ATLLoadedAppManager.updateBackgroundWork();
 	}
 
 	/* a direct-callback alarm (AOSP ListenerWrapper): one-shot, onAlarm() runs on the given Handler or, when that is
@@ -100,11 +121,15 @@ public class AlarmManager {
 
 		@Override
 		public void run() {
+			boolean removed = false;
 			synchronized (sAlarms) {
 				if (sListenerAlarms.get(listener) != this)
 					return;
 				sListenerAlarms.remove(listener);
+				removed = true;
 			}
+			if (removed)
+				ATLLoadedAppManager.updateBackgroundWork();
 			if (executor != null)
 				executor.execute(listener::onAlarm);
 			else
@@ -128,6 +153,7 @@ public class AlarmManager {
 			if (old != null)
 				old.handler.removeCallbacks(old);
 		}
+		ATLLoadedAppManager.updateBackgroundWork();
 		alarm.handler.postDelayed(alarm, delay);
 	}
 

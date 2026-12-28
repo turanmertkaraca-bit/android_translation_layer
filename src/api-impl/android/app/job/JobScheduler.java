@@ -1,6 +1,7 @@
 package android.app.job;
 
 import android.atl.ATLLoadedApp;
+import android.atl.ATLLoadedAppManager;
 import android.content.Context;
 import android.net.Uri;
 import android.os.Handler;
@@ -35,12 +36,34 @@ public class JobScheduler {
 	}
 
 	static Map<Integer, JobInfo> pendingJobs(String namespace) {
-		Map<Integer, JobInfo> jobs = namespaces.get(namespace);
-		if (jobs == null) {
-			jobs = new HashMap<>();
-			namespaces.put(namespace, jobs);
+		synchronized (JobScheduler.class) {
+			Map<Integer, JobInfo> jobs = namespaces.get(namespace);
+			if (jobs == null) {
+				jobs = new HashMap<>();
+				namespaces.put(namespace, jobs);
+			}
+			return jobs;
 		}
-		return jobs;
+	}
+
+	public static boolean hasPendingJobs() {
+		synchronized (JobScheduler.class) {
+			for (Map<Integer, JobInfo> jobs : namespaces.values())
+				if (!jobs.isEmpty())
+					return true;
+			return false;
+		}
+	}
+
+	/* a job finished (jobFinished() or the last work dequeued): forget it and tell the native window */
+	static void removePendingJob(String namespace, int id) {
+		boolean removed;
+		synchronized (JobScheduler.class) {
+			Map<Integer, JobInfo> jobs = namespaces.get(namespace);
+			removed = jobs != null && jobs.remove(id) != null;
+		}
+		if (removed)
+			ATLLoadedAppManager.updateBackgroundWork();
 	}
 
 	/**
@@ -76,7 +99,9 @@ public class JobScheduler {
 	 *     currently started as well as those that are still waiting to run.
 	 */
 	public List<JobInfo> getAllPendingJobs() {
-		return new ArrayList<>(pendingJobs.values());
+		synchronized (JobScheduler.class) {
+			return new ArrayList<>(pendingJobs.values());
+		}
 	};
 
 	/* the services that run jobs through a JobServiceEngine (AOSP binds them; here they live on like a JobService) */
@@ -88,13 +113,17 @@ public class JobScheduler {
 		if (work == null) {
 			throw new NullPointerException("work is null");
 		}
-		JobInfo running = pendingJobs.get(job.getId());
-		if (running != null && running.workParams != null && running.workParams.enqueueWork(work))
-			return 1; //RESULT_SUCCESS
-		JobParameters params = new JobParameters(job, namespace);
-		params.enqueueWork(work);
-		job.workParams = params;
-		pendingJobs.put(job.getId(), job);
+		final JobParameters params;
+		synchronized (JobScheduler.class) {
+			JobInfo running = pendingJobs.get(job.getId());
+			if (running != null && running.workParams != null && running.workParams.enqueueWork(work))
+				return 1; //RESULT_SUCCESS
+			params = new JobParameters(job, namespace);
+			params.enqueueWork(work);
+			job.workParams = params;
+			pendingJobs.put(job.getId(), job);
+		}
+		ATLLoadedAppManager.updateBackgroundWork();
 		new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
 			@Override
 			public void run() {
@@ -167,8 +196,10 @@ public class JobScheduler {
 
 		@Override
 		public void run() {
-			if (pendingJobs.get(job.getId()) != job)
-				return; // cancelled meanwhile
+			synchronized (JobScheduler.class) {
+				if (pendingJobs.get(job.getId()) != job)
+					return; // cancelled meanwhile
+			}
 			try {
 				String className = job.getService().getClassName();
 				Class<? extends JobService> cls = context.get_atl_loaded_app()
@@ -189,13 +220,19 @@ public class JobScheduler {
 
 	public int schedule(JobInfo job) {
 		Slog.i(TAG, "JobScheduler.schedule() called with job: " + job);
-		if (pendingJobs.containsKey(job.getId()))
-			return 1; //RESULT_SUCCESS
-		pendingJobs.put(job.getId(), job);
+		synchronized (JobScheduler.class) {
+			if (pendingJobs.containsKey(job.getId()))
+				return 1; //RESULT_SUCCESS
+			pendingJobs.put(job.getId(), job);
+		}
+		ATLLoadedAppManager.updateBackgroundWork();
 		Start start = new Start(job);
-		if (job.getTriggerContentUris() != null)
-			contentTriggers.put(job, new ContentTrigger(job, start));
-		else
+		if (job.getTriggerContentUris() != null) {
+			ContentTrigger trigger = new ContentTrigger(job, start);
+			synchronized (JobScheduler.class) {
+				contentTriggers.put(job, trigger);
+			}
+		} else
 			new Handler(Looper.getMainLooper()).postDelayed(start, job.minLatencyMillis);
 		return 1; //RESULT_SUCCESS
 	}
@@ -254,12 +291,16 @@ public class JobScheduler {
 		void detach() {
 			handler.removeCallbacksAndMessages(null);
 			context.getContentResolver().unregisterContentObserver(this);
-			contentTriggers.remove(job);
+			synchronized (JobScheduler.class) {
+				contentTriggers.remove(job);
+			}
 		}
 	}
 
 	public JobInfo getPendingJob(int jobId) {
-		return pendingJobs.get(jobId);
+		synchronized (JobScheduler.class) {
+			return pendingJobs.get(jobId);
+		}
 	}
 
 	/**
@@ -267,7 +308,11 @@ public class JobScheduler {
 	 * application.
 	 */
 	public void cancelAll() {
-		for (Integer id : new ArrayList<>(pendingJobs.keySet()))
+		ArrayList<Integer> ids;
+		synchronized (JobScheduler.class) {
+			ids = new ArrayList<>(pendingJobs.keySet());
+		}
+		for (Integer id : ids)
 			cancel(id);
 	}
 
@@ -276,7 +321,11 @@ public class JobScheduler {
 	 * namespace.
 	 */
 	public void cancelInAllNamespaces() {
-		for (String ns : new ArrayList<>(namespaces.keySet()))
+		ArrayList<String> namespaces_snapshot;
+		synchronized (JobScheduler.class) {
+			namespaces_snapshot = new ArrayList<>(namespaces.keySet());
+		}
+		for (String ns : namespaces_snapshot)
 			new JobScheduler(context, ns).cancelAll();
 	}
 
@@ -285,18 +334,28 @@ public class JobScheduler {
 	 */
 	public Map<String, List<JobInfo>> getPendingJobsInAllNamespaces() {
 		Map<String, List<JobInfo>> result = new HashMap<>();
-		for (Map.Entry<String, Map<Integer, JobInfo>> e : namespaces.entrySet())
-			if (!e.getValue().isEmpty())
-				result.put(e.getKey(), new ArrayList<>(e.getValue().values()));
+		synchronized (JobScheduler.class) {
+			for (Map.Entry<String, Map<Integer, JobInfo>> e : namespaces.entrySet())
+				if (!e.getValue().isEmpty())
+					result.put(e.getKey(), new ArrayList<>(e.getValue().values()));
+		}
 		return result;
 	}
 
 	public void cancel(int id) {
-		JobInfo job = pendingJobs.remove(id);
-		ContentTrigger trigger = job != null ? contentTriggers.get(job) : null;
+		JobInfo job;
+		synchronized (JobScheduler.class) {
+			job = pendingJobs.remove(id);
+		}
+		if (job == null)
+			return;
+		ContentTrigger trigger;
+		synchronized (JobScheduler.class) {
+			trigger = contentTriggers.get(job);
+		}
 		if (trigger != null)
 			trigger.detach();
-		JobParameters params = job != null && job.running ? startedParams.remove(job) : null;
+		JobParameters params = job.running ? startedParams.remove(job) : null;
 		if (params != null) {
 			/* AOSP JobServiceContext.cancelExecutingJobLocked(): the service is told with onStopJob() */
 			params.stopReason = JobParameters.STOP_REASON_CANCELLED_BY_APP;
@@ -315,6 +374,7 @@ public class JobScheduler {
 				}
 			});
 		}
+		ATLLoadedAppManager.updateBackgroundWork();
 	}
 
 	private Class<?> loadClass(JobInfo job) {

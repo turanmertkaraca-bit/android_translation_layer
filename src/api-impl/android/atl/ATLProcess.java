@@ -875,8 +875,13 @@ public final class ATLProcess {
 	/** the last service of this process is gone: it ends, like a process without components that AOSP kills */
 	public static void onServicesGone() {
 		/* a process whose provider another process uses stays (AOSP keeps it while the connection lasts), and one
-		 * that shows activities */
+		 * that shows activities or still has background work (services of any package loaded here, pending
+		 * service work, jobs or alarms) */
 		if (!isSecondary() || ATLRemoteContentProvider.hasTransports() || Activity.nativeActivityCount() > 0)
+			return;
+		if (ATLLoadedApp.getPrimaryApplication().hasBackgroundWork())
+			return;
+		if (main_connection == null)
 			return;
 		Parcel reply = Parcel.obtain();
 		try {
@@ -889,7 +894,7 @@ public final class ATLProcess {
 			new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
 				@Override
 				public void run() {
-					if (!ATLLoadedApp.getPrimaryApplication().hasRunningServices() && Activity.nativeActivityCount() == 0)
+					if (!ATLLoadedApp.getPrimaryApplication().hasBackgroundWork() && Activity.nativeActivityCount() == 0)
 						onServicesGone();
 				}
 			}, 1000);
@@ -900,10 +905,10 @@ public final class ATLProcess {
 	}
 
 	/* main.c: the last activity of this process is gone (its window hid instead of closing): the process ends
-	 * like one without components, unless it has services */
+	 * like one without components, unless it has background work */
 	@Export
 	private static void onActivitiesGone() {
-		if (!ATLLoadedApp.getPrimaryApplication().hasRunningServices())
+		if (!ATLLoadedApp.getPrimaryApplication().hasBackgroundWork())
 			onServicesGone();
 	}
 
