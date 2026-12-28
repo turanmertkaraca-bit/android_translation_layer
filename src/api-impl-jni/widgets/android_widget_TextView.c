@@ -74,17 +74,16 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setTextColor(JNIEnv 
 {
 	GtkWidget *widget = GTK_WIDGET(_PTR(_GET_LONG_FIELD(this, "widget")));
 
-	GtkStyleContext *style_context = gtk_widget_get_style_context(widget);
-
+	char *css_string = g_markup_printf_escaped("* { color: #%06x%02x; }", color & 0xFFFFFF, (color >> 24) & 0xFF);
+	GtkCssProvider *css_provider = atl_get_css_provider(css_string);
+	g_free(css_string);
 	GtkCssProvider *old_provider = g_object_get_data(G_OBJECT(widget), "color_style_provider");
+	if (old_provider == css_provider)
+		return;
+
+	GtkStyleContext *style_context = gtk_widget_get_style_context(widget);
 	if (old_provider)
 		gtk_style_context_remove_provider(style_context, GTK_STYLE_PROVIDER(old_provider));
-
-	GtkCssProvider *css_provider = gtk_css_provider_new();
-
-	char *css_string = g_markup_printf_escaped("* { color: #%06x%02x; }", color & 0xFFFFFF, (color >> 24) & 0xFF);
-	gtk_css_provider_load_from_string(css_provider, css_string);
-	g_free(css_string);
 
 	gtk_style_context_add_provider(style_context, GTK_STYLE_PROVIDER(css_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
 	g_object_set_data(G_OBJECT(widget), "color_style_provider", css_provider);
@@ -95,14 +94,16 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setTextColor(JNIEnv 
 JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setTypeface(JNIEnv *env, jobject this, jlong widget_ptr, jobject typeface)
 {
 	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
-	GtkStyleContext *style_context = gtk_widget_get_style_context(widget);
-
 	GtkCssProvider *old_provider = g_object_get_data(G_OBJECT(widget), "typeface_style_provider");
-	if (old_provider)
+	GtkStyleContext *style_context = NULL;
+	if (!typeface) {
+		if (!old_provider)
+			return;
+		style_context = gtk_widget_get_style_context(widget);
 		gtk_style_context_remove_provider(style_context, GTK_STYLE_PROVIDER(old_provider));
-	g_object_set_data(G_OBJECT(widget), "typeface_style_provider", NULL);
-	if (!typeface)
+		g_object_set_data(G_OBJECT(widget), "typeface_style_provider", NULL);
 		return;
+	}
 
 	jstring family = _GET_OBJ_FIELD(typeface, "family", "Ljava/lang/String;");
 	const char *family_str = family ? (*env)->GetStringUTFChars(env, family, NULL) : NULL;
@@ -112,13 +113,17 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setTypeface(JNIEnv *
 
 	char *css_string = g_strdup_printf("* { %s font-weight: %d; font-style: %s; }", family_css,
 	                                   _GET_INT_FIELD(typeface, "weight"), _GET_BOOL_FIELD(typeface, "italic") ? "italic" : "normal");
-	GtkCssProvider *css_provider = gtk_css_provider_new();
-	gtk_css_provider_load_from_string(css_provider, css_string);
+	GtkCssProvider *css_provider = atl_get_css_provider(css_string);
 	g_free(css_string);
 	g_free(family_css);
+	if (old_provider == css_provider)
+		return;
 
+	style_context = gtk_widget_get_style_context(widget);
+	if (old_provider)
+		gtk_style_context_remove_provider(style_context, GTK_STYLE_PROVIDER(old_provider));
 	gtk_style_context_add_provider(style_context, GTK_STYLE_PROVIDER(css_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-	g_object_set_data_full(G_OBJECT(widget), "typeface_style_provider", css_provider, g_object_unref);
+	g_object_set_data(G_OBJECT(widget), "typeface_style_provider", css_provider);
 }
 #pragma GCC diagnostic pop
 
@@ -228,17 +233,18 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setFontPadding(JNIEn
 	g_object_set_data(G_OBJECT(label), "font_padding", GINT_TO_POINTER(padding));
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-	GtkStyleContext *style_context = gtk_widget_get_style_context(GTK_WIDGET(label));
+	char *css_string = g_strdup_printf("* { margin-top: %dpx; margin-bottom: %dpx; }", top, bottom);
+	GtkCssProvider *css_provider = atl_get_css_provider(css_string);
+	g_free(css_string);
 	GtkCssProvider *old_provider = g_object_get_data(G_OBJECT(label), "font_padding_style_provider");
+	if (old_provider == css_provider)
+		return;
+	GtkStyleContext *style_context = gtk_widget_get_style_context(GTK_WIDGET(label));
 	if (old_provider)
 		gtk_style_context_remove_provider(style_context, GTK_STYLE_PROVIDER(old_provider));
-	GtkCssProvider *css_provider = gtk_css_provider_new();
-	char *css_string = g_strdup_printf("* { margin-top: %dpx; margin-bottom: %dpx; }", top, bottom);
-	gtk_css_provider_load_from_string(css_provider, css_string);
-	g_free(css_string);
 	gtk_style_context_add_provider(style_context, GTK_STYLE_PROVIDER(css_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
 #pragma GCC diagnostic pop
-	g_object_set_data_full(G_OBJECT(label), "font_padding_style_provider", css_provider, g_object_unref);
+	g_object_set_data(G_OBJECT(label), "font_padding_style_provider", css_provider);
 }
 
 /* the letter spacing of the label in pixels (TextView.setLetterSpacing() in ems times the text size); the label of a

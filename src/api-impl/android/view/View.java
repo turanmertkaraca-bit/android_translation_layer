@@ -2534,8 +2534,8 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 		paddingTop = top;
 		paddingRight = right;
 		paddingBottom = bottom;
-		gtk(() -> native_setPadding(widget, left, top, right, bottom));
 		if (paddingChanged) {
+			gtk(() -> native_setPadding(widget, left, top, right, bottom));
 			requestLayout();
 		}
 	}
@@ -3645,12 +3645,16 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 	}
 
 	public void setTranslationX(float translationX) {
+		if (this.translationX == translationX)
+			return;
 		this.translationX = translationX;
 		if (parent instanceof View)
 			((View)parent).queueAllocate();
 	}
 
 	public void setTranslationY(float translationY) {
+		if (this.translationY == translationY)
+			return;
 		this.translationY = translationY;
 		if (parent instanceof View)
 			((View)parent).queueAllocate();
@@ -3665,6 +3669,8 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 	}
 
 	public void setAlpha(float alpha) {
+		if (this.alpha == alpha)
+			return;
 		gtk(() -> native_setVisibility(widget, getDrawnVisibility(), alpha * transitionAlpha, isEnabled()));
 		this.alpha = alpha;
 	}

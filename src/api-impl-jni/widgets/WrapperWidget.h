@@ -19,6 +19,9 @@ struct _WrapperWidget {
 	int real_height;
 	gboolean laid_out; /* real_width/real_height come from View.layout(), 0 included */
 	gboolean needs_allocation;
+	/* the Android view is GONE: hide synchronously in snapshot even while the GTK visibility update waits for
+	 * the idle (a GONE child is not laid out and would otherwise be snapshotted without an allocation) */
+	gboolean gone;
 	gboolean intercepting_touch;
 	gboolean custom_dispatch_touch;
 	/* the DecorView, where the Java dispatch of the pointer events starts (like ViewRootImpl's root view) */

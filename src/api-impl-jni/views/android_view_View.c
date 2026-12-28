@@ -91,6 +91,8 @@ static void java_widget_dispose(GObject *java_widget)
 static void java_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
 {
 	for (GtkWidget *child = gtk_widget_get_first_child(widget); child; child = gtk_widget_get_next_sibling(child)) {
+		if (WRAPPER_IS_WIDGET(child) && WRAPPER_WIDGET(child)->gone && !WRAPPER_WIDGET(child)->animating)
+			continue;
 		wrapper_widget_snapshot_shadow(widget, child, snapshot);
 		gtk_widget_snapshot_child(widget, child, snapshot);
 	}
@@ -1076,16 +1078,16 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1setPadding(JNIEnv *env, jo
 		return;
 	}
 
-	GtkStyleContext *style_context = gtk_widget_get_style_context(widget);
+	char *css_string = g_markup_printf_escaped("*{ padding-left: %dpx; padding-top: %dpx; padding-right: %dpx; padding-bottom: %dpx; }", left, top, right, bottom);
+	GtkCssProvider *css_provider = atl_get_css_provider(css_string);
+	g_free(css_string);
 	GtkCssProvider *old_provider = g_object_get_data(G_OBJECT(widget), "padding_style_provider");
+	if (old_provider == css_provider)
+		return;
+
+	GtkStyleContext *style_context = gtk_widget_get_style_context(widget);
 	if (old_provider)
 		gtk_style_context_remove_provider(style_context, GTK_STYLE_PROVIDER(old_provider));
-	GtkCssProvider *css_provider = gtk_css_provider_new();
-
-	char *css_string = g_markup_printf_escaped("*{ padding-left: %dpx; padding-top: %dpx; padding-right: %dpx; padding-bottom: %dpx; }", left, top, right, bottom);
-	gtk_css_provider_load_from_string(css_provider, css_string);
-	g_free(css_string);
-
 	gtk_style_context_add_provider(style_context, GTK_STYLE_PROVIDER(css_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
 	g_object_set_data(G_OBJECT(widget), "padding_style_provider", css_provider);
 }
@@ -1093,12 +1095,14 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1setPadding(JNIEnv *env, jo
 JNIEXPORT void JNICALL Java_android_view_View_native_1setVisibility(JNIEnv *env, jobject this, jlong widget_ptr, jint visibility, jfloat alpha, jboolean sensitive)
 {
 	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
-	GtkWidget *wrapper = gtk_widget_get_parent(widget);
+	GtkWidget *wrapper_widget = gtk_widget_get_parent(widget);
+	if (wrapper_widget && WRAPPER_IS_WIDGET(wrapper_widget))
+		WRAPPER_WIDGET(wrapper_widget)->gone = visibility == android_view_View_GONE;
 
-	atl_safe_gtk_widget_set_visible(wrapper, visibility != android_view_View_GONE);
-	gtk_widget_set_opacity(wrapper, (visibility != android_view_View_INVISIBLE) * alpha);
+	atl_safe_gtk_widget_set_visible(wrapper_widget, visibility != android_view_View_GONE);
+	gtk_widget_set_opacity(wrapper_widget, (visibility != android_view_View_INVISIBLE) * alpha);
 	if (!JAVA_IS_WIDGET(widget))
-		gtk_widget_set_sensitive(wrapper, sensitive && visibility != android_view_View_INVISIBLE && alpha != 0.0f);
+		gtk_widget_set_sensitive(wrapper_widget, sensitive && visibility != android_view_View_INVISIBLE && alpha != 0.0f);
 }
 
 /* the motion controller that turns GTK's crossings and motion into ACTION_HOVER_* events for View.dispatchHoverEvent() */
@@ -1240,6 +1244,57 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1measure(JNIEnv *env, jobje
 	J__View__setMeasuredDimension(env, this, width, height);
 }
 
+/* Cached field IDs for native_layout(), called for every view on every layout pass. Main thread only. */
+static struct {
+	jclass view_class;
+	jfieldID translation_x;
+	jfieldID translation_y;
+	jfieldID has_transform;
+	jfieldID scale_x;
+	jfieldID scale_y;
+	jfieldID rotation;
+	jfieldID rotation_x;
+	jfieldID rotation_y;
+	jfieldID pivot_explicit;
+	jfieldID pivot_x;
+	jfieldID pivot_y;
+	jfieldID animation_matrix;
+	jfieldID matrix_native_instance;
+	jclass matrix_class;
+} layout_fields;
+
+static void ensure_layout_fields(JNIEnv *env, jobject view)
+{
+	if (layout_fields.view_class || !view)
+		return;
+	jclass cls = (*env)->GetObjectClass(env, view);
+	layout_fields.view_class = (jclass)(*env)->NewGlobalRef(env, cls);
+	(*env)->DeleteLocalRef(env, cls);
+	layout_fields.translation_x = (*env)->GetFieldID(env, layout_fields.view_class, "translationX", "F");
+	layout_fields.translation_y = (*env)->GetFieldID(env, layout_fields.view_class, "translationY", "F");
+	layout_fields.has_transform = (*env)->GetFieldID(env, layout_fields.view_class, "hasTransform", "Z");
+	layout_fields.scale_x = (*env)->GetFieldID(env, layout_fields.view_class, "scaleX", "F");
+	layout_fields.scale_y = (*env)->GetFieldID(env, layout_fields.view_class, "scaleY", "F");
+	layout_fields.rotation = (*env)->GetFieldID(env, layout_fields.view_class, "rotation", "F");
+	layout_fields.rotation_x = (*env)->GetFieldID(env, layout_fields.view_class, "rotationX", "F");
+	layout_fields.rotation_y = (*env)->GetFieldID(env, layout_fields.view_class, "rotationY", "F");
+	layout_fields.pivot_explicit = (*env)->GetFieldID(env, layout_fields.view_class, "pivotExplicit", "Z");
+	layout_fields.pivot_x = (*env)->GetFieldID(env, layout_fields.view_class, "pivotX", "F");
+	layout_fields.pivot_y = (*env)->GetFieldID(env, layout_fields.view_class, "pivotY", "F");
+	layout_fields.animation_matrix = (*env)->GetFieldID(env, layout_fields.view_class, "animationMatrix", "Landroid/graphics/Matrix;");
+}
+
+static inline jlong matrix_native_instance(JNIEnv *env, jobject matrix)
+{
+	if (!layout_fields.matrix_class) {
+		jclass cls = (*env)->GetObjectClass(env, matrix);
+		layout_fields.matrix_class = (jclass)(*env)->NewGlobalRef(env, cls);
+		(*env)->DeleteLocalRef(env, cls);
+		layout_fields.matrix_native_instance = (*env)->GetFieldID(env, layout_fields.matrix_class, "native_instance", "J");
+	}
+	return (*env)->GetLongField(env, matrix, layout_fields.matrix_native_instance);
+}
+
 JNIEXPORT void JNICALL Java_android_view_View_native_1layout(JNIEnv *env, jobject this, jlong widget_ptr, jint l, jint t, jint r, jint b)
 {
 	GtkWidget *widget = gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr)));
@@ -1264,8 +1319,9 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1layout(JNIEnv *env, jobjec
 	}
 
 	if (wrapper->jobj) {
-		allocation.x += _GET_FLOAT_FIELD(wrapper->jobj, "translationX");
-		allocation.y += _GET_FLOAT_FIELD(wrapper->jobj, "translationY");
+		ensure_layout_fields(env, wrapper->jobj);
+		allocation.x += (*env)->GetFloatField(env, wrapper->jobj, layout_fields.translation_x);
+		allocation.y += (*env)->GetFloatField(env, wrapper->jobj, layout_fields.translation_y);
 	}
 
 	/* scale and rotation about the pivot like AOSP's RenderNode (View.getMatrix()); GTK draws and
@@ -1273,33 +1329,37 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1layout(JNIEnv *env, jobjec
 	GskTransform *transform = gsk_transform_translate(NULL, &GRAPHENE_POINT_INIT(allocation.x, allocation.y));
 	/* a matrix without inverse (scale 0) draws nothing, but AOSP hit-tests the view as if it had no matrix
 	 * (View.getInverseMatrix() falls back to the identity); GTK would invert it to NaN and pick the view anywhere */
-	wrapper->singular_matrix = wrapper->jobj && _GET_BOOL_FIELD(wrapper->jobj, "hasTransform") && (_GET_FLOAT_FIELD(wrapper->jobj, "scaleX") == 0 || _GET_FLOAT_FIELD(wrapper->jobj, "scaleY") == 0);
+	wrapper->singular_matrix = wrapper->jobj && (*env)->GetBooleanField(env, wrapper->jobj, layout_fields.has_transform)
+	    && ((*env)->GetFloatField(env, wrapper->jobj, layout_fields.scale_x) == 0 || (*env)->GetFloatField(env, wrapper->jobj, layout_fields.scale_y) == 0);
 	if (wrapper->singular_matrix) {
 		gsk_transform_unref(transform);
 		transform = gsk_transform_translate(NULL, &GRAPHENE_POINT_INIT(l, t));
-	} else if (wrapper->jobj && (_GET_FLOAT_FIELD(wrapper->jobj, "rotationX") != 0 || _GET_FLOAT_FIELD(wrapper->jobj, "rotationY") != 0)) {
+	} else if (wrapper->jobj && ((*env)->GetFloatField(env, wrapper->jobj, layout_fields.rotation_x) != 0
+	                             || (*env)->GetFloatField(env, wrapper->jobj, layout_fields.rotation_y) != 0)) {
 		/* a rotation about X or Y: the matrix of View.getMatrix(), projected by RenderNode's camera, which
 		 * holds the translation already */
 		jobject matrix = J__View__getMatrix(env, wrapper->jobj);
 		gsk_transform_unref(transform);
 		transform = gsk_transform_translate(NULL, &GRAPHENE_POINT_INIT(l, t));
-		transform = gsk_transform_matrix(transform, _PTR(_GET_LONG_FIELD(matrix, "native_instance")));
+		transform = gsk_transform_matrix(transform, _PTR(matrix_native_instance(env, matrix)));
 		(*env)->DeleteLocalRef(env, matrix);
-	} else if (wrapper->jobj && _GET_BOOL_FIELD(wrapper->jobj, "hasTransform")) {
+	} else if (wrapper->jobj && (*env)->GetBooleanField(env, wrapper->jobj, layout_fields.has_transform)) {
 		graphene_point_t pivot = GRAPHENE_POINT_INIT(width / 2.f, height / 2.f);
-		if (_GET_BOOL_FIELD(wrapper->jobj, "pivotExplicit"))
-			pivot = GRAPHENE_POINT_INIT(_GET_FLOAT_FIELD(wrapper->jobj, "pivotX"), _GET_FLOAT_FIELD(wrapper->jobj, "pivotY"));
+		if ((*env)->GetBooleanField(env, wrapper->jobj, layout_fields.pivot_explicit))
+			pivot = GRAPHENE_POINT_INIT((*env)->GetFloatField(env, wrapper->jobj, layout_fields.pivot_x),
+			                           (*env)->GetFloatField(env, wrapper->jobj, layout_fields.pivot_y));
 		transform = gsk_transform_translate(transform, &pivot);
-		transform = gsk_transform_rotate(transform, _GET_FLOAT_FIELD(wrapper->jobj, "rotation"));
-		transform = gsk_transform_scale(transform, _GET_FLOAT_FIELD(wrapper->jobj, "scaleX"), _GET_FLOAT_FIELD(wrapper->jobj, "scaleY"));
+		transform = gsk_transform_rotate(transform, (*env)->GetFloatField(env, wrapper->jobj, layout_fields.rotation));
+		transform = gsk_transform_scale(transform, (*env)->GetFloatField(env, wrapper->jobj, layout_fields.scale_x),
+		                               (*env)->GetFloatField(env, wrapper->jobj, layout_fields.scale_y));
 		transform = gsk_transform_translate(transform, &GRAPHENE_POINT_INIT(-pivot.x, -pivot.y));
 	}
 	/* View.setAnimationMatrix(): AOSP's RenderNodeDrawable::setViewProperties() concats it after left/top and
 	 * before the view's own transform; the transform above starts with translate(l, t) */
-	jobject animation_matrix = wrapper->jobj ? _GET_OBJ_FIELD(wrapper->jobj, "animationMatrix", "Landroid/graphics/Matrix;") : NULL;
+	jobject animation_matrix = wrapper->jobj ? (*env)->GetObjectField(env, wrapper->jobj, layout_fields.animation_matrix) : NULL;
 	if (animation_matrix) {
 		GskTransform *outer = gsk_transform_translate(NULL, &GRAPHENE_POINT_INIT(l, t));
-		outer = gsk_transform_matrix(outer, _PTR(_GET_LONG_FIELD(animation_matrix, "native_instance")));
+		outer = gsk_transform_matrix(outer, _PTR(matrix_native_instance(env, animation_matrix)));
 		outer = gsk_transform_translate(outer, &GRAPHENE_POINT_INIT(-l, -t));
 		outer = gsk_transform_transform(outer, transform);
 		gsk_transform_unref(transform);
@@ -1330,20 +1390,19 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1setBackgroundColor(JNIEnv 
 		Java_android_view_View_native_1setBackgroundDrawable(env, this, widget_ptr, background ? _GET_LONG_FIELD(background, "paintable") : 0);
 		return;
 	}
-	wrapper_widget_set_background(wrapper, NULL);
-
-	GtkStyleContext *style_context = gtk_widget_get_style_context(widget);
-
+	char *css_string = g_markup_printf_escaped("* { background-image: none; background-color: #%06x%02x; }", color & 0xFFFFFF, (color >> 24) & 0xFF);
+	GtkCssProvider *css_provider = atl_get_css_provider(css_string);
+	g_free(css_string);
 	GtkCssProvider *old_provider = g_object_get_data(G_OBJECT(widget), "background_style_provider");
+	if (old_provider == css_provider) {
+		wrapper_widget_set_background(wrapper, NULL);
+		return;
+	}
+
+	wrapper_widget_set_background(wrapper, NULL);
+	GtkStyleContext *style_context = gtk_widget_get_style_context(widget);
 	if (old_provider)
 		gtk_style_context_remove_provider(style_context, GTK_STYLE_PROVIDER(old_provider));
-
-	GtkCssProvider *css_provider = gtk_css_provider_new();
-
-	char *css_string = g_markup_printf_escaped("* { background-image: none; background-color: #%06x%02x; }", color & 0xFFFFFF, (color >> 24) & 0xFF);
-	gtk_css_provider_load_from_string(css_provider, css_string);
-	g_free(css_string);
-
 	gtk_style_context_add_provider(style_context, GTK_STYLE_PROVIDER(css_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
 	g_object_set_data(G_OBJECT(widget), "background_style_provider", css_provider);
 	if (((color >> 24) & 0xFF) != 0)
@@ -1387,20 +1446,15 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1setBackgroundDrawable(JNIE
 	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
 	GdkPaintable *paintable = GDK_PAINTABLE(_PTR(paintable_ptr));
 	wrapper_widget_set_background(WRAPPER_WIDGET(gtk_widget_get_parent(widget)), paintable);
-	GtkStyleContext *style_context = gtk_widget_get_style_context(widget);
-
+	GtkCssProvider *css_provider = atl_get_css_provider("* { background-image: none; background-color: #00000000; }");
 	GtkCssProvider *old_provider = g_object_get_data(G_OBJECT(widget), "background_style_provider");
-	if (old_provider)
-		gtk_style_context_remove_provider(style_context, GTK_STYLE_PROVIDER(old_provider));
-
-	GtkCssProvider *css_provider = gtk_css_provider_new();
-
-	char *css_string = g_markup_printf_escaped("* { background-image: none; background-color: #00000000; }");
-	gtk_css_provider_load_from_string(css_provider, css_string);
-	g_free(css_string);
-
-	gtk_style_context_add_provider(style_context, GTK_STYLE_PROVIDER(css_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-	g_object_set_data(G_OBJECT(widget), "background_style_provider", css_provider);
+	if (old_provider != css_provider) {
+		GtkStyleContext *style_context = gtk_widget_get_style_context(widget);
+		if (old_provider)
+			gtk_style_context_remove_provider(style_context, GTK_STYLE_PROVIDER(old_provider));
+		gtk_style_context_add_provider(style_context, GTK_STYLE_PROVIDER(css_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+		g_object_set_data(G_OBJECT(widget), "background_style_provider", css_provider);
+	}
 	if (paintable)
 		widget_set_needs_allocation(widget);
 }
