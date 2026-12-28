@@ -45,6 +45,8 @@ public final class NetworkCapabilities implements android.os.Parcelable {
 	public static final int NET_CAPABILITY_MMTEL = 33;
 	public static final int NET_CAPABILITY_PRIORITIZE_LATENCY = 34;
 	public static final int NET_CAPABILITY_PRIORITIZE_BANDWIDTH = 35;
+	public static final int NET_CAPABILITY_LOCAL_NETWORK = 36;
+	public static final int NET_CAPABILITY_NOT_BANDWIDTH_CONSTRAINED = 37;
 
 	public static final int TRANSPORT_CELLULAR = 0;
 	public static final int TRANSPORT_WIFI = 1;
@@ -61,15 +63,16 @@ public final class NetworkCapabilities implements android.os.Parcelable {
 	private static final long NOT_RESTRICTED = 1L << NET_CAPABILITY_NOT_RESTRICTED;
 	private static final long TRUSTED = 1L << NET_CAPABILITY_TRUSTED;
 	private static final long NOT_VPN = 1L << NET_CAPABILITY_NOT_VPN;
+	private static final long NOT_BANDWIDTH_CONSTRAINED = 1L << NET_CAPABILITY_NOT_BANDWIDTH_CONSTRAINED;
 
 	private static final int MIN_NET_CAPABILITY = NET_CAPABILITY_MMS;
-	private static final int MAX_NET_CAPABILITY = NET_CAPABILITY_PRIORITIZE_BANDWIDTH;
+	private static final int MAX_NET_CAPABILITY = NET_CAPABILITY_NOT_BANDWIDTH_CONSTRAINED;
 
 	private static final int MIN_TRANSPORT = TRANSPORT_CELLULAR;
 	private static final int MAX_TRANSPORT = TRANSPORT_SATELLITE;
 
-	// AOSP sets these on every freshly constructed instance
-	private static final long DEFAULT_CAPABILITIES = NOT_RESTRICTED | TRUSTED | NOT_VPN;
+	// AOSP on Android 16 (V+): NOT_BANDWIDTH_CONSTRAINED is set on every freshly constructed instance
+	private static final long DEFAULT_CAPABILITIES = NOT_RESTRICTED | TRUSTED | NOT_VPN | NOT_BANDWIDTH_CONSTRAINED;
 
 	private long mNetworkCapabilities = DEFAULT_CAPABILITIES;
 	private long mTransportTypes;
