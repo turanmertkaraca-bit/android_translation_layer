@@ -4,9 +4,10 @@
 void activity_start(JNIEnv *env, jobject activity_object);
 void activity_window_ready(void);
 void activity_close_all(void);
-/* the window's close request: TRUE if the app keeps running without its window (a foreground service runs) */
+/* the window's close request: TRUE if the app keeps running without its window (a foreground service or
+ * background work runs); the window is hidden and its activities are kept for activity_window_present() */
 gboolean activity_window_close_request(void);
-/* shows the app's window again (also after it was closed while a foreground service kept the app running) */
+/* shows the app's window again (also after it was hidden while the app was running in the background) */
 void activity_window_present(void);
 /* ends the app, even while a foreground service runs */
 void activity_app_quit(void);

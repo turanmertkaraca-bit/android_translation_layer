@@ -105,6 +105,10 @@ public abstract class Service extends ContextWrapper implements android.content.
 
 	private static native void nativeSetForegroundServices(int count);
 
+	/* ATL: the process has work to finish without a window (running services, pending service starts/binds,
+	 * scheduled jobs or alarms); the native window stays alive in the background while it is true */
+	public static native void nativeSetBackgroundWork(boolean hasWork);
+
 	public Application getApplication() {
 		return this.get_atl_loaded_app().getApplication();
 	}

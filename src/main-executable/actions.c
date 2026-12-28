@@ -2,6 +2,7 @@
 #include <gtk/gtk.h>
 #include <jni.h>
 
+#include "../api-impl-jni/app/android_app_Activity.h"
 #include "../api-impl-jni/defines.h"
 #include "../api-impl-jni/util.h"
 
@@ -18,10 +19,9 @@ static void action_start_activity(GSimpleAction *action, GVariant *parameter, gp
 		(*env)->ExceptionDescribe(env);
 		(*env)->ExceptionClear(env);
 	}
-	/* to the front, with the activation token GtkApplication took from the call's platform data */
-	GtkWindow *window = gtk_application_get_active_window(GTK_APPLICATION(g_application_get_default()));
-	if (window)
-		gtk_window_present(window);
+	/* to the front, with the activation token GtkApplication took from the call's platform data; also restores
+	 * the window and resumes the activity when the app was in the background */
+	activity_window_present();
 }
 
 static void action_start_service(GSimpleAction *action, GVariant *parameter, gpointer user_data)

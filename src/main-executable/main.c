@@ -675,14 +675,22 @@ static void add_android_fonts(void)
 		pango_fc_font_map_config_changed(PANGO_FC_FONT_MAP(font_map));
 }
 
-/* --uri while the app runs already (it owns its application ID on the bus): like a browser on Android, hand the
- * link to the running instance as a VIEW intent (startActivity there, onNewIntent() for a singleTop/singleTask
- * activity) instead of starting the app a second time. Returns TRUE if the running instance took it. */
-static gboolean forward_uri_to_running_app(GApplication *app, const char *uri)
+/* --uri while the app runs already, or another plain launch of it (it owns its application ID on the bus):
+ * like a browser on Android, hand the link to the running instance as a VIEW intent (startActivity there,
+ * onNewIntent() for a singleTop/singleTask activity) instead of starting the app a second time; a plain launch
+ * activates its task, which brings a backgrounded window back. Returns TRUE if the running instance took it. */
+static gboolean forward_to_running_app(GApplication *app, const char *uri)
 {
 	const char *app_id = g_application_get_application_id(app);
+	if (!app_id || !strcmp(app_id, "com.example.demo_application"))
+		return FALSE;
 	GDBusConnection *bus = g_application_get_dbus_connection(app);
-	if (!bus || !strcmp(app_id, "com.example.demo_application"))
+	gboolean own_bus = FALSE;
+	if (!bus) {
+		bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
+		own_bus = TRUE;
+	}
+	if (!bus)
 		return FALSE;
 	GVariant *has_owner = g_dbus_connection_call_sync(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
 	                                                  "NameHasOwner", g_variant_new("(s)", app_id), G_VARIANT_TYPE("(b)"),
@@ -692,8 +700,11 @@ static gboolean forward_uri_to_running_app(GApplication *app, const char *uri)
 		g_variant_get(has_owner, "(b)", &running);
 		g_variant_unref(has_owner);
 	}
-	if (!running)
+	if (!running) {
+		if (own_bus)
+			g_object_unref(bus);
 		return FALSE;
+	}
 	/* object path of a GApplication: the ID with '/' for '.' and '_' for '-' */
 	char *path = g_strdup_printf("/%s", app_id);
 	g_strdelimit(path, ".", '/');
@@ -706,21 +717,34 @@ static gboolean forward_uri_to_running_app(GApplication *app, const char *uri)
 	const char *startup_id = getenv("DESKTOP_STARTUP_ID");
 	if (startup_id && *startup_id)
 		g_variant_builder_add(&platform_data, "{sv}", "desktop-startup-id", g_variant_new_string(startup_id));
-	GVariant *intent = g_variant_new(INTENT_G_VARIANT_TYPE_STRING, "android.intent.action.VIEW", "", uri, NULL, "");
 	GError *error = NULL;
-	GVariant *ret = g_dbus_connection_call_sync(bus, app_id, path, "org.freedesktop.Application", "ActivateAction",
-	                                            g_variant_new("(s@av@a{sv})", "startActivity",
-	                                                          g_variant_new_array(G_VARIANT_TYPE_VARIANT, (GVariant *[]){g_variant_new_variant(intent)}, 1),
-	                                                          g_variant_builder_end(&platform_data)),
-	                                            NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL, &error);
+	GVariant *ret;
+	gboolean has_uri = uri && *uri;
+	if (has_uri) {
+		GVariant *intent = g_variant_new(INTENT_G_VARIANT_TYPE_STRING, "android.intent.action.VIEW", "", uri, NULL, "");
+		ret = g_dbus_connection_call_sync(bus, app_id, path, "org.freedesktop.Application", "ActivateAction",
+		                                  g_variant_new("(s@av@a{sv})", "startActivity",
+		                                                g_variant_new_array(G_VARIANT_TYPE_VARIANT, (GVariant *[]){g_variant_new_variant(intent)}, 1),
+		                                                g_variant_builder_end(&platform_data)),
+		                                  NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL, &error);
+	} else {
+		ret = g_dbus_connection_call_sync(bus, app_id, path, "org.freedesktop.Application", "Activate",
+		                                  g_variant_new("(@a{sv})", g_variant_builder_end(&platform_data)),
+		                                  NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL, &error);
+	}
 	g_free(path);
+	if (own_bus)
+		g_object_unref(bus);
 	if (!ret) {
-		fprintf(stderr, "the running app did not take the URI: %s\n", error->message);
+		fprintf(stderr, "the running app did not take the %s: %s\n", has_uri ? "URI" : "activate request", error->message);
 		g_error_free(error);
 		return FALSE;
 	}
 	g_variant_unref(ret);
-	fprintf(stderr, "handed the URI to the running app: %s\n", uri);
+	if (has_uri)
+		fprintf(stderr, "handed the URI to the running app: %s\n", uri);
+	else
+		fprintf(stderr, "activated the running app\n");
 	return TRUE;
 }
 
@@ -903,16 +927,20 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
 			(*env)->ExceptionClear(env);
 		}
 		activity_start(env, activity);
+		activity_window_present();
 		return;
 	}
 	/* a process of the app for its components with android:process, started by the main process (ATLProcess.java):
 	 * it creates the Application and then serves the main process; its window shows only for its activities */
 	const char *atl_process_name = getenv("ATL_PROCESS_NAME");
-	if (!atl_process_name && uri_option && *uri_option && forward_uri_to_running_app(G_APPLICATION(app), uri_option))
+	if (!atl_process_name && !d->install && !d->install_internal && !d->apk_instrumentation_class && !d->attach_agent
+	    && !d->extra_string_keys
+	    && forward_to_running_app(G_APPLICATION(app), (uri_option && *uri_option) ? uri_option : NULL))
 		exit(0);
 	const char *package_name;
 	jobject activity_object;
 	jobject application_object;
+	jstring app_label_jstr = NULL;
 
 	char **apk_classpaths = g_new0(gchar *, nfiles + 1); // +1 for NULL terminator for g_strjoinv
 	char *apk_name = g_file_get_basename(files[0]);
@@ -1056,6 +1084,20 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
 		_exit(10);
 	}
 
+	/* the name of the application for the desktop, which notifications carry as their app_name (GLib takes the
+	 * program name otherwise, android-translation-layer): before anything of the app runs, so notifications it
+	 * posts from Application.onCreate() or a service already have it */
+	app_label_jstr = J__Application__get_app_label(env, application_object);
+	if ((*env)->ExceptionCheck(env)) {
+		(*env)->ExceptionDescribe(env);
+		(*env)->ExceptionClear(env);
+		app_label_jstr = NULL;
+	} else if (app_label_jstr) {
+		const char *app_label = _CSTRING(app_label_jstr);
+		g_set_application_name(app_label);
+		(*env)->ReleaseStringUTFChars(env, app_label_jstr, app_label);
+	}
+
 	J__ContentProvider__createContentProviders(env);
 	if ((*env)->ExceptionCheck(env)) {
 		(*env)->ExceptionDescribe(env);
@@ -1132,11 +1174,7 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
 
 		XdpPortal *portal = xdp_portal_new();
 
-		const char *app_label = _CSTRING(J__Application__get_app_label(env, application_object));
-		if ((*env)->ExceptionCheck(env)) {
-			(*env)->ExceptionDescribe(env);
-			(*env)->ExceptionClear(env);
-		}
+		const char *app_label = app_label_jstr ? _CSTRING(app_label_jstr) : package_name;
 
 		GVariant *icon_serialized = NULL;
 		if (!d->install_internal) {
@@ -1239,16 +1277,6 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
 		xdp_portal_dynamic_launcher_prepare_install(portal, NULL, app_label, icon_serialized, XDP_LAUNCHER_APPLICATION, NULL, TRUE, TRUE, NULL, dynamic_launcher_ready_callback, cb_data);
 		return;
 	}
-
-	/* the name of the application for the desktop, which notifications carry as their app_name
-	 * (GLib takes the program name otherwise, android-translation-layer) */
-	jstring app_label_jstr = J__Application__get_app_label(env, application_object);
-	if ((*env)->ExceptionCheck(env)) {
-		(*env)->ExceptionDescribe(env);
-		(*env)->ExceptionClear(env);
-	}
-	else if (app_label_jstr)
-		g_set_application_name(_CSTRING(app_label_jstr));
 
 	/* until the activity sets its title: the application's label, as the caption of a desktop window in AOSP
 	 * (WindowDecorTaskResourceLoader: pm.getApplicationLabel()) */
@@ -1364,7 +1392,8 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
 static void activate(GtkApplication *app, struct jni_callback_data *d)
 {
 	if (window) { // this is not the first launch, but a DBus activate request to the running app
-		gtk_window_present(GTK_WINDOW(window));
+		/* also when the app went to the background: restores its window and resumes its activity */
+		activity_window_present();
 		return;
 	}
 	fprintf(stderr, "error: usage: ./android-translation-layer [app.apk] [-l path/to/activity]\n"

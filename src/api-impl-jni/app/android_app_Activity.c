@@ -844,9 +844,9 @@ static void activity_update_current(JNIEnv *env)
  * (PictureInPictureParams.isAutoEnterEnabled(); TaskFragment.startPausing() with shouldAutoPip). When the
  * window comes back, the activity on top of the back stack is resumed. */
 static gboolean window_hidden = FALSE;
-/* The window hides because the user closed it (the task is removed, see activity_window_close_request()):
- * not the Home button, so no onUserLeaveHint() and no picture-in-picture, which would open a new window
- * (e.g. Firefox with a fullscreen video) for an app the user just closed */
+/* The window hides because the user closed it (the app goes to the background, see
+ * activity_window_close_request()): not the Home button, so no onUserLeaveHint() and no picture-in-picture, which
+ * would open a new window (e.g. Firefox with a fullscreen video) for an app the user just closed */
 static gboolean task_removing = FALSE;
 
 static void window_set_hidden(gboolean hidden)
@@ -868,17 +868,21 @@ static void window_set_hidden(gboolean hidden)
 			activity_stop(env, activity, true);
 		}
 	} else if (!hidden) {
-		if (activity_current && activity_current == (activity_backlog ? activity_backlog->data : NULL))
-			activity_focus(env, activity_current);
-		else
+		if (activity_current && activity_current == (activity_backlog ? activity_backlog->data : NULL)) {
+			/* an activity that started while it was hidden is already resumed: do not resume it twice */
+			if (activity_get_bool(env, activity_current, "paused") || !activity_get_bool(env, activity_current, "started"))
+				activity_focus(env, activity_current);
+		} else
 			activity_update_current(env);
 	}
 }
 
-/* the window closed while a foreground service kept the app running (see activity_window_close_request()) */
+/* the window hides while the app keeps running in the background (see activity_window_close_request()) */
 static gboolean window_closed = FALSE;
 static gboolean app_quitting = FALSE;
-static int foreground_services = 0;
+static gint foreground_services = 0;
+static gint has_background_work = 0;
+static gint close_hidden_window_scheduled = 0;
 
 /* GTK applies a new toplevel state only when it paints the next frame (before-paint), and it does not paint
  * while it waits for the compositor's frame callback for the last one. A compositor does not send frame
@@ -945,45 +949,34 @@ static void on_frame_clock_after_paint(GdkFrameClock *clock, GdkSurface *surface
 	}
 }
 
-/* The user closed the app's window. Like removing the task of an Android app whose foreground service runs on
- * (its process keeps running, e.g. for the music it plays, see Service.startForeground()), the window hides and
- * the task's activities are destroyed; the window comes back with activity_window_present() (MPRIS Raise), and
- * the app ends once no foreground service is left. */
+/* The user closed the app's window. Like an Android app that goes to the background while it still has work
+ * (a foreground service, a running service of any package in this process, a pending service start/bind, a
+ * scheduled job or alarm), the window hides and the task stays: the shown activity is paused and stopped like
+ * when the app is left, but its activities are kept so activity_window_present() resumes them. The process ends
+ * once no foreground service and no background work is left. */
 gboolean activity_window_close_request(void)
 {
-	if (app_quitting || foreground_services <= 0)
+	if (app_quitting)
+		return FALSE;
+	if (g_atomic_int_get(&foreground_services) <= 0 && !g_atomic_int_get(&has_background_work))
 		return FALSE;
 	window_closed = TRUE;
 	task_removing = TRUE;
 	window_set_hidden(TRUE);
 	task_removing = FALSE;
 	gtk_widget_set_visible(GTK_WIDGET(window), FALSE);
-	/* The user removed the task (ActivityTaskSupervisor.removeTask()): its activities finish and are destroyed
-	 * (Task.removeActivities(); e.g. Firefox stops its media in onDestroy() when finishing), then
-	 * cleanUpRemovedTask(): its started services get onTaskRemoved() with the task's base intent,
-	 * android:stopWithTask services stop. Not when the last activity finished (Task.removeIfPossible() does
-	 * not clean up services). The process stays while a foreground service runs. */
-	if (activity_backlog) {
-		JNIEnv *env = get_jni_env();
-		for (GList *l = activity_backlog; l != NULL; l = l->next)
-			_SET_BOOL_FIELD(l->data, "finishing", JNI_TRUE);
-		activity_close_all();
-		J__ATLLoadedApp__cleanUpServices(env);
-		if ((*env)->ExceptionCheck(env)) {
-			(*env)->ExceptionDescribe(env);
-			(*env)->ExceptionClear(env);
-		}
-	}
 	return TRUE;
 }
 
 void activity_window_present(void)
 {
+	if (!window)
+		return;
 	gtk_window_present(window);
 	if (window_closed) {
 		window_closed = FALSE;
 		window_set_hidden(FALSE);
-		/* the task was removed with its activities (see activity_window_close_request()): like the app's
+		/* no activities left (the last one finished while the app was in the background): like the app's
 		 * launcher icon, this starts its main activity again */
 		if (!activity_backlog) {
 			JNIEnv *env = get_jni_env();
@@ -1007,16 +1000,39 @@ void activity_app_quit(void)
 
 static void close_hidden_window(gpointer user_data)
 {
-	if (window_closed && foreground_services <= 0)
-		gtk_window_close(window);
+	g_atomic_int_set(&close_hidden_window_scheduled, 0);
+	if (!window || !GTK_IS_WINDOW(window) || !window_closed || app_quitting)
+		return;
+	if (g_atomic_int_get(&foreground_services) > 0 || g_atomic_int_get(&has_background_work))
+		return;
+	gtk_window_close(window);
+}
+
+/* runs on the GLib main context: native service/job/alarm calls can drop the last hold from another thread */
+static void schedule_close_hidden_window(void)
+{
+	if (g_atomic_int_compare_and_exchange(&close_hidden_window_scheduled, 0, 1))
+		g_idle_add_once(close_hidden_window, NULL);
 }
 
 /* Service.startForeground()/stopForeground(): the number of foreground services of the app */
 JNIEXPORT void JNICALL Java_android_app_Service_nativeSetForegroundServices(JNIEnv *env, jclass clazz, jint count)
 {
-	foreground_services = count;
-	if (count <= 0 && window_closed)
-		g_idle_add_once(close_hidden_window, NULL);
+	g_atomic_int_set(&foreground_services, count);
+	if (count <= 0)
+		schedule_close_hidden_window();
+}
+
+/* Service.nativeSetBackgroundWork(): whether the app has work to finish without its window (services, pending
+ * service starts/binds, jobs, alarms). The window closes once neither foreground services nor this are left. */
+JNIEXPORT void JNICALL Java_android_app_Service_nativeSetBackgroundWork(JNIEnv *env, jclass clazz, jboolean has_work)
+{
+	gint value = has_work ? 1 : 0;
+	if (g_atomic_int_get(&has_background_work) == value)
+		return;
+	g_atomic_int_set(&has_background_work, value);
+	if (!value)
+		schedule_close_hidden_window();
 }
 
 /* GTK drops the compositor's close request (GDK_DELETE) for the app's window while a modal dialog of
@@ -1966,6 +1982,9 @@ void activity_start(JNIEnv *env, jobject activity_object)
 	/* the decor view is added to AtlPages when the activity is shown (pages_show()) */
 	activity_update_current(env);
 	transition_from = NULL;
+	/* an activity that starts in the background brings the app's window back */
+	if (window_closed)
+		activity_window_present();
 }
 
 JNIEXPORT void JNICALL Java_android_app_Activity_nativeFinish(JNIEnv *env, jobject this, jlong window)

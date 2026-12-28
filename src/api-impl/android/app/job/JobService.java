@@ -57,7 +57,7 @@ public abstract class JobService extends Service {
 				}
 			}, needsReschedule ? params.jobInfo.initialBackoffMillis : params.jobInfo.periodicMillis);
 		} else {
-			JobScheduler.pendingJobs(params.namespace).remove(params.jobInfo.getId());
+			JobScheduler.removePendingJob(params.namespace, params.jobInfo.getId());
 		}
 	}
 }
