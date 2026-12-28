@@ -287,7 +287,7 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setMarkup(JNIEnv *en
 	if (!label)
 		return;
 	const char *markup = (*env)->GetStringUTFChars(env, markup_jstr, NULL);
-	atl_safe_gtk_label_set_markup(label, markup);
+	gtk_label_set_markup(label, markup);
 	(*env)->ReleaseStringUTFChars(env, markup_jstr, markup);
 
 	PangoAttrList *pango_attrs = pango_attr_list_new();

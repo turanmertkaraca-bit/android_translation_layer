@@ -69,12 +69,41 @@ public final class ATLLoadedAppManager {
 	 * of a shared uid on AOSP, so Binder callers are not mistaken for the primary app alone. */
 	/* The class loader a Bundle/Parcel uses when the caller passes none (AOSP framework loader): ATL's
 	 * framework loader only sees api-impl.jar, so Parcelables of the app (JobScheduler bundles, etc.)
-	 * need the primary application's loader, which has the framework loader as its parent. */
-	public static ClassLoader getDefaultClassLoader(ClassLoader fallback) {
-		ATLLoadedApp app = ATLLoadedApp.getLoadedPrimaryApplication();
-		if (app != null && app.class_loader != null)
-			return app.class_loader;
-		return fallback;
+	 * need the primary application's loader, or one of the other packages loaded into this process. */
+	private static ClassLoader default_class_loader;
+	private static ClassLoader default_class_loader_base;
+
+	public static synchronized ClassLoader getDefaultClassLoader(ClassLoader fallback) {
+		ATLLoadedApp primary = ATLLoadedApp.getLoadedPrimaryApplication();
+		if (primary == null || primary.class_loader == null)
+			return fallback;
+		if (default_class_loader == null || default_class_loader_base != fallback) {
+			default_class_loader_base = fallback;
+			default_class_loader = new ClassLoader(fallback) {
+				@Override
+				protected Class<?> findClass(String name) throws ClassNotFoundException {
+					ATLLoadedApp app = ATLLoadedApp.getLoadedPrimaryApplication();
+					if (app != null && app.class_loader != null) {
+						try {
+							return app.class_loader.loadClass(name);
+						} catch (ClassNotFoundException ignored) {
+						}
+					}
+					synchronized (load_lock) {
+						for (ATLLoadedApp loaded : loaded_apps.values()) {
+							if (loaded.class_loader == null || (app != null && loaded.class_loader == app.class_loader))
+								continue;
+							try {
+								return loaded.class_loader.loadClass(name);
+							} catch (ClassNotFoundException ignored) {
+							}
+						}
+					}
+					throw new ClassNotFoundException(name);
+				}
+			};
+		}
+		return default_class_loader;
 	}
 
 	public static String[] getPackagesInProcess() {
