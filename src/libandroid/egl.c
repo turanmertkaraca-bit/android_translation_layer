@@ -130,6 +130,24 @@ void bionic_glGetPointervKHR(GLenum pname, void **params)
 		func(pname, params);
 }
 
+#ifndef EGL_PLATFORM_ANDROID_KHR
+#define EGL_PLATFORM_ANDROID_KHR 0x3141
+#endif
+
+EGLBoolean bionic_eglInitialize(EGLDisplay display, EGLint *major, EGLint *minor);
+EGLBoolean bionic_eglBindAPI(EGLenum api);
+EGLContext bionic_eglCreateContext(EGLDisplay display, EGLConfig config, EGLContext share_context, const EGLint *attrib_list);
+EGLBoolean bionic_eglDestroyContext(EGLDisplay display, EGLContext context);
+EGLBoolean bionic_eglSwapInterval(EGLDisplay display, EGLint interval);
+EGLBoolean bionic_eglWaitGL(void);
+EGLBoolean bionic_eglWaitNative(EGLint engine);
+const char *bionic_eglQueryString(EGLDisplay display, EGLint name);
+EGLint bionic_eglGetError(void);
+EGLDisplay bionic_eglGetPlatformDisplay(EGLenum platform, void *native_display, const EGLAttrib *attrib_list);
+EGLDisplay bionic_eglGetPlatformDisplayEXT(EGLenum platform, void *native_display, const EGLint *attrib_list);
+EGLContext bionic_eglGetCurrentContext(void);
+EGLDisplay bionic_eglGetCurrentDisplay(void);
+
 void (*bionic_eglGetProcAddress(char const *procname))(void)
 {
 	if (__unlikely__(!strcmp(procname, "eglPresentationTimeANDROID")))
@@ -148,6 +166,32 @@ void (*bionic_eglGetProcAddress(char const *procname))(void)
 	 * an ANativeWindow surface for framebuffer 0 (Flutter's Impeller loads all GL functions this way) */
 	if (!strcmp(procname, "glBindFramebuffer"))
 		return (void (*)(void))bionic_glBindFramebuffer;
+	if (!strcmp(procname, "eglInitialize"))
+		return (void (*)(void))bionic_eglInitialize;
+	if (!strcmp(procname, "eglBindAPI"))
+		return (void (*)(void))bionic_eglBindAPI;
+	if (!strcmp(procname, "eglCreateContext"))
+		return (void (*)(void))bionic_eglCreateContext;
+	if (!strcmp(procname, "eglDestroyContext"))
+		return (void (*)(void))bionic_eglDestroyContext;
+	if (!strcmp(procname, "eglSwapInterval"))
+		return (void (*)(void))bionic_eglSwapInterval;
+	if (!strcmp(procname, "eglWaitGL"))
+		return (void (*)(void))bionic_eglWaitGL;
+	if (!strcmp(procname, "eglWaitNative"))
+		return (void (*)(void))bionic_eglWaitNative;
+	if (!strcmp(procname, "eglQueryString"))
+		return (void (*)(void))bionic_eglQueryString;
+	if (!strcmp(procname, "eglGetError"))
+		return (void (*)(void))bionic_eglGetError;
+	if (!strcmp(procname, "eglGetPlatformDisplay"))
+		return (void (*)(void))bionic_eglGetPlatformDisplay;
+	if (!strcmp(procname, "eglGetPlatformDisplayEXT"))
+		return (void (*)(void))bionic_eglGetPlatformDisplayEXT;
+	if (!strcmp(procname, "eglGetCurrentContext"))
+		return (void (*)(void))bionic_eglGetCurrentContext;
+	if (!strcmp(procname, "eglGetCurrentDisplay"))
+		return (void (*)(void))bionic_eglGetCurrentDisplay;
 
 	return eglGetProcAddress(procname);
 }
@@ -178,6 +222,100 @@ EGLBoolean bionic_eglTerminate(EGLDisplay display)
 	if (display == bionic_eglGetDisplay(EGL_DEFAULT_DISPLAY))
 		return EGL_TRUE;
 	return eglTerminate(display);
+}
+
+/* EGL 1.x entry points SDL and other NDK apps resolve with dlsym on a GL library handle: bionic_translation's
+ * dlsym finds these bionic_ overrides globally, so every EGL entry point SDL loads needs one (otherwise SDL's
+ * SDL_EGL_LoadLibrary fails on the first one missing and SDL_GL_CreateContext returns NULL). */
+EGLBoolean bionic_eglInitialize(EGLDisplay display, EGLint *major, EGLint *minor)
+{
+	return eglInitialize(display, major, minor);
+}
+
+EGLBoolean bionic_eglBindAPI(EGLenum api)
+{
+	return eglBindAPI(api);
+}
+
+EGLContext bionic_eglCreateContext(EGLDisplay display, EGLConfig config, EGLContext share_context, const EGLint *attrib_list)
+{
+	EGLContext context = eglCreateContext(display, config, share_context, attrib_list);
+	if (!context) {
+		/* same GLES1 -> desktop GL compatibility fallback as the Java EGLImpl (Mesa dropped GLES1) */
+		EGLint client_version = 1;
+		if (attrib_list) {
+			for (const EGLint *a = attrib_list; *a != EGL_NONE; a += 2) {
+				if (a[0] == EGL_CONTEXT_CLIENT_VERSION) {
+					client_version = a[1];
+					break;
+				}
+			}
+		}
+		if (client_version == 1) {
+			EGLenum prev_api = eglQueryAPI();
+			eglBindAPI(EGL_OPENGL_API);
+			context = eglCreateContext(display, (EGLConfig)0, share_context, NULL);
+			eglBindAPI(prev_api);
+		}
+	}
+	return context;
+}
+
+EGLBoolean bionic_eglDestroyContext(EGLDisplay display, EGLContext context)
+{
+	return eglDestroyContext(display, context);
+}
+
+EGLBoolean bionic_eglSwapInterval(EGLDisplay display, EGLint interval)
+{
+	return eglSwapInterval(display, interval);
+}
+
+EGLBoolean bionic_eglWaitGL(void)
+{
+	return eglWaitGL();
+}
+
+EGLBoolean bionic_eglWaitNative(EGLint engine)
+{
+	return eglWaitNative(engine);
+}
+
+const char *bionic_eglQueryString(EGLDisplay display, EGLint name)
+{
+	return eglQueryString(display, name);
+}
+
+EGLint bionic_eglGetError(void)
+{
+	return eglGetError();
+}
+
+/* SDL_EGL_LoadLibrary(…, platform=0) on EGL 1.5/CreateContext: the app's display is GTK's Wayland/X11 display, not
+ * the host's default (EGL_PLATFORM_ANDROID_KHR/0 from an Android app means "the default display" here) */
+EGLDisplay bionic_eglGetPlatformDisplay(EGLenum platform, void *native_display, const EGLAttrib *attrib_list)
+{
+	if (platform == 0 || platform == EGL_PLATFORM_ANDROID_KHR)
+		return bionic_eglGetDisplay((EGLNativeDisplayType)native_display);
+	return eglGetPlatformDisplay(platform, native_display, attrib_list);
+}
+
+EGLDisplay bionic_eglGetPlatformDisplayEXT(EGLenum platform, void *native_display, const EGLint *attrib_list)
+{
+	if (platform == 0 || platform == EGL_PLATFORM_ANDROID_KHR)
+		return bionic_eglGetDisplay((EGLNativeDisplayType)native_display);
+	EGLDisplay (*host)(EGLenum, void *, const EGLint *) = (void *)eglGetProcAddress("eglGetPlatformDisplayEXT");
+	return host ? host(platform, native_display, attrib_list) : EGL_NO_DISPLAY;
+}
+
+EGLContext bionic_eglGetCurrentContext(void)
+{
+	return eglGetCurrentContext();
+}
+
+EGLDisplay bionic_eglGetCurrentDisplay(void)
+{
+	return eglGetCurrentDisplay();
 }
 
 /* EGL_ANDROID_recordable is mandatory and EGL_ANDROID_framebuffer_target present on every Android device (AOSP
