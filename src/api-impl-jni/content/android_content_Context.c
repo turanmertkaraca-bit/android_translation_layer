@@ -72,8 +72,16 @@ static gboolean appearance_from_portal = FALSE;
 static jint appearance_ui_mode_night(void)
 {
 	gboolean dark = color_scheme == 1;
-	if (!appearance_from_portal)
+	if (!appearance_from_portal) {
+#if GTK_CHECK_VERSION(4, 20, 0)
+		/* gtk-application-prefer-dark-theme is deprecated in GTK 4.20 and warns when accessed */
+		int scheme = 0; /* GTK_INTERFACE_COLOR_SCHEME_UNSUPPORTED */
+		g_object_get(gtk_settings_get_default(), "gtk-interface-color-scheme", &scheme, NULL);
+		dark = scheme == 2 /* GTK_INTERFACE_COLOR_SCHEME_DARK */;
+#else
 		g_object_get(gtk_settings_get_default(), "gtk-application-prefer-dark-theme", &dark, NULL);
+#endif
+	}
 	return dark ? /*UI_MODE_NIGHT_YES*/ 0x20 : /*UI_MODE_NIGHT_NO*/ 0x10;
 }
 
@@ -89,7 +97,13 @@ static gboolean appearance_setting(const char *namespace, const char *key, GVari
 		return FALSE;
 	if (!strcmp(key, "color-scheme") && g_variant_is_of_type(value, G_VARIANT_TYPE_UINT32)) {
 		color_scheme = g_variant_get_uint32(value);
+#if GTK_CHECK_VERSION(4, 20, 0)
+		/* 0 UNSUPPORTED, 1 DEFAULT, 2 DARK, 3 LIGHT (GtkInterfaceColorScheme) */
+		g_object_set(gtk_settings_get_default(), "gtk-interface-color-scheme",
+		             color_scheme == 1 ? 2 : color_scheme == 2 ? 3 : 1, NULL);
+#else
 		g_object_set(gtk_settings_get_default(), "gtk-application-prefer-dark-theme", color_scheme == 1, NULL);
+#endif
 	} else if (!strcmp(key, "contrast") && g_variant_is_of_type(value, G_VARIANT_TYPE_UINT32)) {
 		contrast = g_variant_get_uint32(value);
 	} else if (!strcmp(key, "accent-color") && g_variant_is_of_type(value, G_VARIANT_TYPE("(ddd)"))) {
