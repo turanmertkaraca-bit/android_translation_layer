@@ -1095,6 +1095,10 @@ EGLBoolean bionic_eglMakeCurrent(EGLDisplay display, EGLSurface draw, EGLSurface
 		atl_surface->back_buffer = g_async_queue_timeout_pop(atl_surface->unused_buffers, 100000); // 100ms
 	fit_back_buffer(atl_surface, native_window);
 	glBindFramebuffer(GL_FRAMEBUFFER, atl_surface->back_buffer ? atl_surface->back_buffer->gl_framebuffer : 0);
+	/* EGL initializes the GL viewport to the surface size when a window surface is made current. The context
+	 * is host-current without a surface here (the app draws into ATL's FBO), where the viewport would stay
+	 * 0x0 and NanoVG's gles2 backend (which never calls glViewport) would draw nothing (SDL2's sample UI). */
+	glViewport(0, 0, atl_surface->width, atl_surface->height);
 	EGL_DEBUG("eglMakeCurrent -> %d current=%p draw=%p back_buffer=%p (error 0x%x)\n", ret, (void *)eglGetCurrentContext(),
 	          (void *)eglGetCurrentSurface(EGL_DRAW), (void *)atl_surface->back_buffer, eglGetError());
 	return ret;
