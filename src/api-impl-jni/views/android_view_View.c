@@ -1372,6 +1372,11 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1layout(JNIEnv *env, jobjec
 		(*env)->DeleteLocalRef(env, animation_matrix);
 	}
 	gtk_widget_allocate(widget, allocation.width, allocation.height, -1, transform);
+	/* A 0x0 allocation of a visible wrapper clears GTK's alloc_needed flag in gtk_widget_allocate() without
+	 * calling widget_class->size_allocate (the geometry did not change), so wrapper_widget_allocate() is not
+	 * necessarily run. Record that the wrapper is allocated here: a visible wrapper is safe to snapshot now. */
+	if (gtk_widget_get_visible(widget))
+		wrapper->gtk_allocated = TRUE;
 }
 
 JNIEXPORT void JNICALL Java_android_view_View_native_1requestLayout(JNIEnv *env, jobject this, jlong widget_ptr)
