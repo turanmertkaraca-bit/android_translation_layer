@@ -12,7 +12,9 @@ struct ANativeWindow {
 	GtkWidget *surface_view_widget;
 	struct wl_display *wayland_display;
 	struct wl_surface *wayland_surface;
+	struct wl_subsurface *wayland_subsurface;
 	Display *x11_display;
+	gboolean direct_egl; /* ATL_DIRECT_EGL made a real Wayland/X11 EGL window for this surface */
 	gulong resize_handler;
 	int refcount;
 	jobject surface; /* the android.view.Surface of this window (a global reference) */

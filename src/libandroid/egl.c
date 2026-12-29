@@ -66,64 +66,6 @@ static struct ANativeWindow *surface_native_window(EGLSurface surface)
 	return table_lookup(&egl_surface_hashtable, surface);
 }
 
-// temporary for debugging
-static void PrintConfigAttributes(EGLDisplay display, EGLConfig config)
-{
-	EGLint value;
-	printf("-------------------------------------------------------------------------------\n");
-	eglGetConfigAttrib(display, config, EGL_CONFIG_ID, &value);
-	printf("EGL_CONFIG_ID %d\n", value);
-
-	eglGetConfigAttrib(display, config, EGL_BUFFER_SIZE, &value);
-	printf("EGL_BUFFER_SIZE %d\n", value);
-	eglGetConfigAttrib(display, config, EGL_RED_SIZE, &value);
-	printf("EGL_RED_SIZE %d\n", value);
-	eglGetConfigAttrib(display, config, EGL_GREEN_SIZE, &value);
-	printf("EGL_GREEN_SIZE %d\n", value);
-	eglGetConfigAttrib(display, config, EGL_BLUE_SIZE, &value);
-	printf("EGL_BLUE_SIZE %d\n", value);
-	eglGetConfigAttrib(display, config, EGL_ALPHA_SIZE, &value);
-	printf("EGL_ALPHA_SIZE %d\n", value);
-	eglGetConfigAttrib(display, config, EGL_DEPTH_SIZE, &value);
-	printf("EGL_DEPTH_SIZE %d\n", value);
-	eglGetConfigAttrib(display, config, EGL_STENCIL_SIZE, &value);
-	printf("EGL_STENCIL_SIZE %d\n", value);
-	eglGetConfigAttrib(display, config, EGL_SAMPLE_BUFFERS, &value);
-	printf("EGL_SAMPLE_BUFFERS %d\n", value);
-	eglGetConfigAttrib(display, config, EGL_SAMPLES, &value);
-	printf("EGL_SAMPLES %d\n", value);
-
-	eglGetConfigAttrib(display, config, EGL_CONFIG_CAVEAT, &value);
-	switch (value) {
-		case EGL_NONE:
-			printf("EGL_CONFIG_CAVEAT EGL_NONE\n");
-			break;
-		case EGL_SLOW_CONFIG:
-			printf("EGL_CONFIG_CAVEAT EGL_SLOW_CONFIG\n");
-			break;
-	}
-
-	eglGetConfigAttrib(display, config, EGL_MAX_PBUFFER_WIDTH, &value);
-	printf("EGL_MAX_PBUFFER_WIDTH %d\n", value);
-	eglGetConfigAttrib(display, config, EGL_MAX_PBUFFER_HEIGHT, &value);
-	printf("EGL_MAX_PBUFFER_HEIGHT %d\n", value);
-	eglGetConfigAttrib(display, config, EGL_MAX_PBUFFER_PIXELS, &value);
-	printf("EGL_MAX_PBUFFER_PIXELS %d\n", value);
-	eglGetConfigAttrib(display, config, EGL_NATIVE_RENDERABLE, &value);
-	printf("EGL_NATIVE_RENDERABLE %s \n", (value ? "true" : "false"));
-	eglGetConfigAttrib(display, config, EGL_NATIVE_VISUAL_ID, &value);
-	printf("EGL_NATIVE_VISUAL_ID %d\n", value);
-	eglGetConfigAttrib(display, config, EGL_NATIVE_VISUAL_TYPE, &value);
-	printf("EGL_NATIVE_VISUAL_TYPE %d\n", value);
-	eglGetConfigAttrib(display, config, EGL_RENDERABLE_TYPE, &value);
-	printf("EGL_RENDERABLE_TYPE %d\n", value);
-	eglGetConfigAttrib(display, config, EGL_SURFACE_TYPE, &value);
-	printf("EGL_SURFACE_TYPE %d\n", value);
-	eglGetConfigAttrib(display, config, EGL_TRANSPARENT_TYPE, &value);
-	printf("EGL_TRANSPARENT_TYPE %d\n", value);
-	printf("-------------------------------------------------------------------------------\n");
-}
-
 static bool set_presentation_time(EGLSurface surface, int64_t time);
 
 /* EGL_ANDROID_presentation_time (eglPresentationTimeANDROIDImpl() -> native_window_set_buffers_timestamp()): the
@@ -153,7 +95,8 @@ EGLClientBuffer bionic_eglGetNativeClientBufferANDROID(const struct AHardwareBuf
  * buffer, which the host EGL does not know, so it is only accepted there */
 static EGLBoolean bionic_eglSetDamageRegionKHR(EGLDisplay display, EGLSurface surface, EGLint *rects, EGLint n_rects)
 {
-	if (surface_native_window(surface))
+	struct ANativeWindow *native_window = surface_native_window(surface);
+	if (native_window && !native_window->direct_egl)
 		return EGL_TRUE;
 	EGLBoolean (*host)(EGLDisplay, EGLSurface, EGLint *, EGLint) = (void *)eglGetProcAddress("eglSetDamageRegionKHR");
 	return host ? host(display, surface, rects, n_rects) : EGL_FALSE;
@@ -197,16 +140,14 @@ void (*bionic_eglGetProcAddress(char const *procname))(void)
 		return (void (*)(void))bionic_eglCreateImageKHR;
 	if (!strcmp(procname, "eglCreateImage"))
 		return (void (*)(void))bionic_eglCreateImage;
-	if (!getenv("ATL_DIRECT_EGL")) {
-		if (!strcmp(procname, "eglSetDamageRegionKHR"))
-			return (void (*)(void))bionic_eglSetDamageRegionKHR;
-		if (!strcmp(procname, "eglSwapBuffersWithDamageKHR") || !strcmp(procname, "eglSwapBuffersWithDamageEXT"))
-			return (void (*)(void))bionic_eglSwapBuffersWithDamage;
-		/* EGL_KHR_get_all_proc_addresses: the same function as the exported one, which binds the back buffer of
-		 * an ANativeWindow surface for framebuffer 0 (Flutter's Impeller loads all GL functions this way) */
-		if (!strcmp(procname, "glBindFramebuffer"))
-			return (void (*)(void))bionic_glBindFramebuffer;
-	}
+	if (!strcmp(procname, "eglSetDamageRegionKHR"))
+		return (void (*)(void))bionic_eglSetDamageRegionKHR;
+	if (!strcmp(procname, "eglSwapBuffersWithDamageKHR") || !strcmp(procname, "eglSwapBuffersWithDamageEXT"))
+		return (void (*)(void))bionic_eglSwapBuffersWithDamage;
+	/* EGL_KHR_get_all_proc_addresses: the same function as the exported one, which binds the back buffer of
+	 * an ANativeWindow surface for framebuffer 0 (Flutter's Impeller loads all GL functions this way) */
+	if (!strcmp(procname, "glBindFramebuffer"))
+		return (void (*)(void))bionic_glBindFramebuffer;
 
 	return eglGetProcAddress(procname);
 }
@@ -372,6 +313,7 @@ struct _ATLSurface {
 	/* the window of a Surface of another process (ANativeWindow.remote_fd): the buffers go there instead of to a
 	 * widget of this process */
 	struct ANativeWindow *remote;
+	EGLConfig config; /* chosen config, for eglQuerySurface() */
 	/* the window of an ImageReader's Surface (ANativeWindow.image_reader, also an encoder's input surface): the
 	 * buffers are AHardwareBuffers that eglSwapBuffers() queues to the reader */
 	struct ANativeWindow *consumer;
@@ -520,12 +462,12 @@ EGLSurface bionic_eglCreateWindowSurface(EGLDisplay display, EGLConfig config, s
 
 	ANativeWindow_acquire(native_window);
 
-	PrintConfigAttributes(display, config);
 	EGLSurface surface;
-	if (getenv("ATL_DIRECT_EGL")) {
+	if (native_window->direct_egl) {
 		surface = eglCreateWindowSurface(display, config, native_window->egl_window, attrib_list);
 	} else {
 		ATLSurface *atl_surface = g_object_new(atl_surface_get_type(), NULL);
+		atl_surface->config = config;
 		atl_surface->width = native_window->width;
 		atl_surface->height = native_window->height;
 		/* no buffer has a file descriptor yet; fit_back_buffer() closes it for every surface */
@@ -572,11 +514,6 @@ EGLSurface bionic_eglCreateWindowSurface(EGLDisplay display, EGLConfig config, s
 		surface = atl_surface;
 	}
 
-	printf("EGL::: native_window->egl_window: %p\n", native_window->egl_window);
-	printf("EGL::: eglGetError: %d\n", eglGetError());
-
-	printf("EGL::: ret: %p\n", surface);
-
 	if (surface)
 		table_insert(&egl_surface_hashtable, surface, native_window);
 	else
@@ -594,7 +531,7 @@ EGLBoolean bionic_eglDestroySurface(EGLDisplay display, EGLSurface surface)
 		return eglDestroySurface(display, surface);
 
 	EGLBoolean ret = EGL_TRUE;
-	if (getenv("ATL_DIRECT_EGL")) {
+	if (native_window->direct_egl) {
 		ret = eglDestroySurface(display, surface);
 	} else {
 		ATLSurface *atl_surface = surface;
@@ -671,7 +608,6 @@ static void remote_buffer_share(ATLSurface *atl_surface, int i)
 			return;
 		}
 	}
-	fprintf(stderr, "EGL::: buffer %d of a surface of another process: %s, %dx%d\n", i, msg.fourcc ? "dmabuf" : "memfd", msg.width, msg.height);
 	if (buffer->egl_image)
 		eglDestroyImage(display, buffer->egl_image);
 	buffer->egl_image = NULL;
@@ -831,7 +767,8 @@ static void fit_back_buffer(ATLSurface *atl_surface, struct ANativeWindow *nativ
 
 static bool set_presentation_time(EGLSurface surface, int64_t time)
 {
-	if (getenv("ATL_DIRECT_EGL") || !surface_native_window(surface))
+	struct ANativeWindow *native_window = surface_native_window(surface);
+	if (!native_window || native_window->direct_egl)
 		return false;
 	ATLSurface *atl_surface = surface;
 	if (atl_surface->consumer)
@@ -922,10 +859,18 @@ static EGLBoolean consumer_swap_buffers(ATLSurface *atl_surface)
 
 EGLBoolean bionic_eglMakeCurrent(EGLDisplay display, EGLSurface draw, EGLSurface read, EGLContext context)
 {
-	if (getenv("ATL_DIRECT_EGL"))
-		return eglMakeCurrent(display, draw, read, context);
 	struct ANativeWindow *native_window = surface_native_window(draw);
-	if (!native_window) {
+	EGLContext previous = eglGetCurrentContext();
+	if (previous && previous != context) {
+		table_remove(&draw_surface_hashtable, previous);
+		table_remove(&read_surface_hashtable, previous);
+	}
+	if (!native_window || native_window->direct_egl) {
+		/* the context draws to a host EGL surface (or none): no ATLSurface mapping may stay behind */
+		if (context) {
+			table_remove(&draw_surface_hashtable, context);
+			table_remove(&read_surface_hashtable, context);
+		}
 		return eglMakeCurrent(display, draw, read, context);
 	}
 	table_insert(&draw_surface_hashtable, context, draw);
@@ -1029,10 +974,8 @@ EGLBoolean bionic_eglSwapBuffers(EGLDisplay display, EGLSurface surface)
 	 * forever for a frame callback of its never shown wl_surface (OsmAnd's GLThread drew one frame) */
 	if (table_lookup(&wayland_pbuffers, surface))
 		return EGL_TRUE;
-	if (getenv("ATL_DIRECT_EGL"))
-		return eglSwapBuffers(display, surface);
 	struct ANativeWindow *native_window = surface_native_window(surface);
-	if (!native_window) {
+	if (!native_window || native_window->direct_egl) {
 		return eglSwapBuffers(display, surface);
 	}
 	ATLSurface *atl_surface = surface;
@@ -1061,41 +1004,50 @@ EGLBoolean bionic_eglSwapBuffers(EGLDisplay display, EGLSurface surface)
 
 EGLBoolean bionic_eglQuerySurface(EGLDisplay display, EGLSurface surface, EGLint attribute, EGLint *value)
 {
-	if (getenv("ATL_DIRECT_EGL"))
-		return eglQuerySurface(display, surface, attribute, value);
 	struct ANativeWindow *native_window = surface_native_window(surface);
-	if (!native_window)
+	if (!native_window || native_window->direct_egl)
 		return eglQuerySurface(display, surface, attribute, value);
+	ATLSurface *atl_surface = surface;
 	if (attribute == EGL_WIDTH) {
-		*value = ((ATLSurface *)surface)->width; // the size of its buffers, as on the window of another process
+		*value = atl_surface->width; // the size of its buffers, as on the window of another process
 	} else if (attribute == EGL_HEIGHT) {
-		*value = ((ATLSurface *)surface)->height;
+		*value = atl_surface->height;
 	} else if (attribute == 0x313D /* EGL_BUFFER_AGE_EXT */) {
 		/* the back buffer's contents are not kept for the app: it redraws everything */
 		*value = 0;
-	} else {
-		printf("bionic_eglQuerySurface(%p, %p, %d, %p): attribute not implemented\n", display, surface, attribute, value);
-		return eglQuerySurface(display, surface, attribute, value);
+	} else if (attribute == EGL_RENDER_BUFFER) {
+		*value = EGL_BACK_BUFFER;
+	} else if (attribute == EGL_SWAP_BEHAVIOR) {
+		*value = EGL_BUFFER_DESTROYED;
+	} else if (attribute == EGL_MULTISAMPLE_RESOLVE) {
+		*value = EGL_MULTISAMPLE_RESOLVE_DEFAULT;
+	} else if (attribute == EGL_HORIZONTAL_RESOLUTION || attribute == EGL_VERTICAL_RESOLUTION) {
+		*value = EGL_DONT_CARE;
+	} else if (attribute == EGL_PIXEL_ASPECT_RATIO) {
+		*value = 1;
+	} else if (!eglGetConfigAttrib(display, atl_surface->config, attribute, value)) {
+		/* never pass ATL's own surface pointer to the host EGL: it is not a host EGLSurface */
+		return EGL_FALSE;
 	}
 	return EGL_TRUE;
 }
 
 EGLSurface bionic_eglGetCurrentSurface(EGLint readdraw)
 {
-	if (getenv("ATL_DIRECT_EGL"))
-		return eglGetCurrentSurface(readdraw);
 	EGLContext current_context = eglGetCurrentContext();
+	EGLSurface surface = NULL;
 	if (readdraw == EGL_READ)
-		return table_lookup(&read_surface_hashtable, current_context);
+		surface = table_lookup(&read_surface_hashtable, current_context);
 	else if (readdraw == EGL_DRAW)
-		return table_lookup(&draw_surface_hashtable, current_context);
-
-	return NULL;
+		surface = table_lookup(&draw_surface_hashtable, current_context);
+	if (surface)
+		return surface;
+	return eglGetCurrentSurface(readdraw);
 }
 
 void bionic_glBindFramebuffer(GLenum target, GLuint framebuffer)
 {
-	if (getenv("ATL_DIRECT_EGL") || framebuffer != 0)
+	if (framebuffer != 0)
 		return glBindFramebuffer(target, framebuffer);
 	ATLSurface *atl_surface = table_lookup(&draw_surface_hashtable, eglGetCurrentContext());
 	return glBindFramebuffer(target, atl_surface && atl_surface->back_buffer ? atl_surface->back_buffer->gl_framebuffer : 0);

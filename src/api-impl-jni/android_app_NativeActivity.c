@@ -116,6 +116,7 @@ struct NativeCode {
 	//const char* obbPathObj;
 
 	ANativeWindow *nativeWindow;
+	jobject currentSurface; /* global ref to the Surface nativeWindow belongs to */
 	int32_t lastWindowWidth;
 	int32_t lastWindowHeight;
 
@@ -128,10 +129,13 @@ struct NativeCode {
 struct NativeCode *NativeCode_new(void *_dlhandle, ANativeActivity_createFunc *_createFunc)
 {
 	struct NativeCode *this = malloc(sizeof(struct NativeCode));
-	memset(&this->callbacks, 0, sizeof(this->callbacks));
+	memset(this, 0, sizeof(*this));
 	this->dlhandle = _dlhandle;
 	this->createActivityFunc = _createFunc;
 	this->nativeWindow = NULL;
+	this->currentSurface = NULL;
+	this->lastWindowWidth = 0;
+	this->lastWindowHeight = 0;
 	//this->mainWorkRead = this->mainWorkWrite = -1;
 
 	return this;
@@ -144,12 +148,31 @@ struct AssetManager *AAssetManager_fromJava(JNIEnv *env, jobject asset_manager);
 
 void NativeCode_setSurface(struct NativeCode *this, jobject _surface)
 {
+	JNIEnv *env = this->native_activity.env;
 	if (_surface != NULL) {
-		this->nativeWindow = ANativeWindow_fromSurface(this->native_activity.env, _surface);
+		/* SurfaceView calls surfaceChanged() for every resize with the same Surface: keep the same
+		 * ANativeWindow instead of destroying and recreating it (games hold it, and the old code never
+		 * passed onNativeWindowResized()) */
+		if (this->nativeWindow && this->currentSurface && (*env)->IsSameObject(env, this->currentSurface, _surface))
+			return;
+		if (this->nativeWindow) {
+			ANativeWindow_release(this->nativeWindow);
+			this->nativeWindow = NULL;
+		}
+		if (this->currentSurface) {
+			(*env)->DeleteGlobalRef(env, this->currentSurface);
+			this->currentSurface = NULL;
+		}
+		this->nativeWindow = ANativeWindow_fromSurface(env, _surface);
+		this->currentSurface = (*env)->NewGlobalRef(env, _surface);
 	} else {
 		if (this->nativeWindow) {
 			ANativeWindow_release(this->nativeWindow);
 			this->nativeWindow = NULL;
+		}
+		if (this->currentSurface) {
+			(*env)->DeleteGlobalRef(env, this->currentSurface);
+			this->currentSurface = NULL;
 		}
 	}
 }
@@ -490,69 +513,76 @@ void Java_android_app_NativeActivity_onWindowFocusChangedNative(JNIEnv *env, job
 
 void Java_android_app_NativeActivity_onSurfaceCreatedNative(JNIEnv *env, jobject clazz, jlong handle, jobject surface)
 {
-	printf("STUB - onSurfaceCreated_native\n");
-	/*	if (handle != 0) {
-		struct NativeCode* code = (struct NativeCode*)_PTR(handle);
-		code->setSurface(surface);
-		if (code->nativeWindow != NULL && code->callbacks.onNativeWindowCreated != NULL) {
-			code->callbacks.onNativeWindowCreated((ANativeActivity *)code, code->nativeWindow.get());
-		}
-	}*/
+	if (handle == 0 || surface == NULL)
+		return;
+	struct NativeCode *code = (struct NativeCode *)_PTR(handle);
+	if (code->nativeWindow && code->currentSurface && (*env)->IsSameObject(env, code->currentSurface, surface))
+		return;
+	if (code->nativeWindow) {
+		ANativeWindow *old = code->nativeWindow;
+		if (code->callbacks.onNativeWindowDestroyed != NULL)
+			code->callbacks.onNativeWindowDestroyed((ANativeActivity *)code, old);
+		NativeCode_setSurface(code, NULL);
+	}
+	NativeCode_setSurface(code, surface);
+	if (code->nativeWindow != NULL && code->callbacks.onNativeWindowCreated != NULL)
+		code->callbacks.onNativeWindowCreated((ANativeActivity *)code, code->nativeWindow);
 }
 
 void Java_android_app_NativeActivity_onSurfaceChangedNative(JNIEnv *env, jobject clazz, jlong handle, jobject surface,
                                                             jint format, jint width, jint height)
 {
-	if (handle != 0) {
-		struct NativeCode *code = (struct NativeCode *)_PTR(handle);
-		ANativeWindow *oldNativeWindow = code->nativeWindow;
-		NativeCode_setSurface(code, surface);
-		if (oldNativeWindow != code->nativeWindow) {
-			if (oldNativeWindow != NULL && code->callbacks.onNativeWindowDestroyed != NULL) {
-				code->callbacks.onNativeWindowDestroyed((ANativeActivity *)code, oldNativeWindow);
-				ANativeWindow_release(oldNativeWindow); // TODO: can it happen that this will be done by the callback and we will have double free?
-			}
-			if (code->nativeWindow != NULL) {
-				if (code->callbacks.onNativeWindowCreated != NULL) {
-					code->callbacks.onNativeWindowCreated((ANativeActivity *)code, code->nativeWindow);
-				}
-				code->lastWindowWidth = width;
-				code->lastWindowHeight = height;
-			}
-		} else {
-			// Maybe it resized?
-			if (width != code->lastWindowWidth
-			    || height != code->lastWindowHeight) {
-				if (code->callbacks.onNativeWindowResized != NULL) {
-					code->callbacks.onNativeWindowResized((ANativeActivity *)code, code->nativeWindow);
-				}
-			}
+	if (handle == 0 || surface == NULL)
+		return;
+	struct NativeCode *code = (struct NativeCode *)_PTR(handle);
+	if (code->nativeWindow && code->currentSurface && (*env)->IsSameObject(env, code->currentSurface, surface)) {
+		if (width != code->lastWindowWidth || height != code->lastWindowHeight) {
+			code->lastWindowWidth = width;
+			code->lastWindowHeight = height;
+			if (code->callbacks.onNativeWindowResized != NULL)
+				code->callbacks.onNativeWindowResized((ANativeActivity *)code, code->nativeWindow);
 		}
+		return;
+	}
+	if (code->nativeWindow) {
+		ANativeWindow *old = code->nativeWindow;
+		if (code->callbacks.onNativeWindowDestroyed != NULL)
+			code->callbacks.onNativeWindowDestroyed((ANativeActivity *)code, old);
+		NativeCode_setSurface(code, NULL);
+	}
+	NativeCode_setSurface(code, surface);
+	if (code->nativeWindow != NULL) {
+		code->lastWindowWidth = width;
+		code->lastWindowHeight = height;
+		if (code->callbacks.onNativeWindowCreated != NULL)
+			code->callbacks.onNativeWindowCreated((ANativeActivity *)code, code->nativeWindow);
 	}
 }
 
-void Java_android_app_NativeActivity_onSurfaceRedrawNeededNative(JNIEnv *env, jobject clazz, jlong handle, jobject surface /*?*/)
+void Java_android_app_NativeActivity_onSurfaceRedrawNeededNative(JNIEnv *env, jobject clazz, jlong handle, jobject surface)
 {
-	printf("STUB - onSurfaceRedrawNeeded_native\n");
-	/*if (handle != 0) {
-		struct NativeCode* code = (struct NativeCode*)_PTR(handle);
-		if (code->nativeWindow != NULL && code->callbacks.onNativeWindowRedrawNeeded != NULL) {
-			code->callbacks.onNativeWindowRedrawNeeded((ANativeActivity *)code, code->nativeWindow.get());
-		}
-	}*/
+	if (handle == 0)
+		return;
+	struct NativeCode *code = (struct NativeCode *)_PTR(handle);
+	if (code->nativeWindow != NULL && code->callbacks.onNativeWindowRedrawNeeded != NULL)
+		code->callbacks.onNativeWindowRedrawNeeded((ANativeActivity *)code, code->nativeWindow);
 }
 
 void Java_android_app_NativeActivity_onSurfaceDestroyedNative(JNIEnv *env, jobject clazz, jlong handle)
 {
-	printf("STUB - onSurfaceDestroyed_native\n");
-	/*if (handle != 0) {
-		struct NativeCode* code = (struct NativeCode*)_PTR(handle);
-		if (code->nativeWindow != NULL && code->callbacks.onNativeWindowDestroyed != NULL) {
-			code->callbacks.onNativeWindowDestroyed(code,
-					code->nativeWindow.get());
-		}
-		code->setSurface(NULL);
-	}*/
+	if (handle == 0)
+		return;
+	struct NativeCode *code = (struct NativeCode *)_PTR(handle);
+	if (code->nativeWindow != NULL) {
+		if (code->callbacks.onNativeWindowDestroyed != NULL)
+			code->callbacks.onNativeWindowDestroyed((ANativeActivity *)code, code->nativeWindow);
+		NativeCode_setSurface(code, NULL);
+	} else if (code->currentSurface) {
+		(*env)->DeleteGlobalRef(env, code->currentSurface);
+		code->currentSurface = NULL;
+	}
+	code->lastWindowWidth = 0;
+	code->lastWindowHeight = 0;
 }
 
 void Java_android_app_NativeActivity_onInputQueueCreatedNative(JNIEnv *env, jobject clazz, jlong handle, jlong queue)

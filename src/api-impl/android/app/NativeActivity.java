@@ -333,7 +333,7 @@ public class NativeActivity extends Activity implements SurfaceHolder.Callback,
 	}
 
 	void setWindowFlags(int flags, int mask) {
-		//getWindow().setFlags(flags, mask);
+		getWindow().setFlags(flags, mask);
 	}
 
 	void setWindowFormat(int format) {

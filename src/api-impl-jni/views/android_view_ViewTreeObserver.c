@@ -142,7 +142,6 @@ JNIEXPORT void JNICALL Java_android_view_ViewTreeObserver_native_1set_1have_1glo
 	GtkWidget *window = _PTR(_GET_LONG_FIELD(this, "window"));
 
 	if (!window) {
-		fprintf(stderr, "Java_android_view_ViewTreeObserver_native_1set_1have_1global_1layout_1listeners: no window\n");
 		return;
 	}
 
@@ -166,7 +165,6 @@ JNIEXPORT void JNICALL Java_android_view_ViewTreeObserver_native_1set_1have_1pre
 	GtkWidget *window = _PTR(_GET_LONG_FIELD(this, "window"));
 
 	if (!window) {
-		fprintf(stderr, "Java_android_view_ViewTreeObserver_native_1set_1have_1predraw_1listeners: no window\n");
 		return;
 	}
 

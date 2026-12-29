@@ -2327,12 +2327,17 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 
 	private native void nativeSetFullscreen(long widget, boolean fullscreen);
 
+	/* Window flags / InsetsController use the same fullscreen state as SYSTEM_UI_FLAG_FULLSCREEN */
+	void setWindowFullscreen(boolean fullscreen) {
+		gtk(() -> nativeSetFullscreen(widget, fullscreen));
+	}
+
 	public void setSystemUiVisibility(int visibility) {
-		/* like ViewRootImpl.controlInsetsForCompatibility(): only SYSTEM_UI_FLAG_FULLSCREEN hides the status bar
-		   and the caption bar; LAYOUT_FULLSCREEN only lays the content out behind the status bar
-		   (adjustLayoutParamsForCompatibility()), which ATL's window does not have (e.g. CoordinatorLayout
-		   sets it for fitsSystemWindows) */
-		gtk(() -> nativeSetFullscreen(widget, (visibility & View.SYSTEM_UI_FLAG_FULLSCREEN) != 0));
+		/* like ViewRootImpl.controlInsetsForCompatibility(): SYSTEM_UI_FLAG_FULLSCREEN hides the status bar and
+		   SYSTEM_UI_FLAG_HIDE_NAVIGATION the navigation bar; either makes ATL's window fullscreen. LAYOUT_FULLSCREEN
+		   only lays the content out behind the status bar (adjustLayoutParamsForCompatibility()), which ATL's
+		   window does not have (e.g. CoordinatorLayout sets it for fitsSystemWindows) */
+		gtk(() -> nativeSetFullscreen(widget, (visibility & (View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION)) != 0));
 		system_ui_visibility = visibility;
 		final View root = getRootView();
 		final int clearable = visibility & SYSTEM_UI_CLEARABLE_FLAGS;

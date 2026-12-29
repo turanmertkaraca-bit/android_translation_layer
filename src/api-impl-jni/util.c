@@ -264,9 +264,8 @@ static void free_pending_label_content(gpointer data)
 	g_free(pending);
 }
 
-static gboolean apply_label_content_idle(gpointer data)
+static void apply_pending_label_content(GtkWidget *label)
 {
-	GtkWidget *label = data;
 	struct pending_label_content *pending = g_object_get_data(G_OBJECT(label), "atl-label-content-pending");
 	if (pending) {
 		gboolean markup = pending->markup;
@@ -277,9 +276,40 @@ static gboolean apply_label_content_idle(gpointer data)
 		g_object_set_data(G_OBJECT(label), "atl-label-applied-markup", GINT_TO_POINTER(markup ? 1 : 0));
 		g_free(text);
 	}
+}
+
+static gboolean apply_label_content_idle(gpointer data)
+{
+	GtkWidget *label = data;
 	g_object_set_data(G_OBJECT(label), "atl-label-content-pending-id", NULL);
+	apply_pending_label_content(label);
 	g_object_unref(label);
 	return G_SOURCE_REMOVE;
+}
+
+/* A list adapter fills in rows while Android's layout runs inside GTK's allocate/measure phase; the text is
+ * deferred until the layout is over, but the row is measured right there (e.g. glmark2's benchmark list got
+ * zero-height labels and drew no rows). Apply pending text before measuring/allocating the widget. */
+static void flush_pending_labels(GtkWidget *widget)
+{
+	gpointer pending = g_object_get_data(G_OBJECT(widget), "atl-label-content-pending");
+	if (pending) {
+		guint id = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(widget), "atl-label-content-pending-id"));
+		if (id) {
+			g_source_remove(id);
+			g_object_set_data(G_OBJECT(widget), "atl-label-content-pending-id", NULL);
+		}
+		apply_pending_label_content(widget);
+	}
+	for (GtkWidget *child = gtk_widget_get_first_child(widget); child; child = gtk_widget_get_next_sibling(child))
+		flush_pending_labels(child);
+}
+
+void atl_flush_pending_label_content(GtkWidget *widget)
+{
+	if (!widget || snapshot_in_progress)
+		return;
+	flush_pending_labels(widget);
 }
 
 static void set_label_content(GtkLabel *label, const char *str, gboolean markup)

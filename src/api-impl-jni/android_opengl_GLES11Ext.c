@@ -5,6 +5,7 @@
 #include "defines.h"
 #include "util.h"
 #include "android_opengl_GLES1.h"
+#include "../libandroid/native_window.h"
 
 #include "generated_headers/android_opengl_GLES11Ext.h"
 
@@ -1041,7 +1042,7 @@ JNIEXPORT jboolean JNICALL Java_android_opengl_GLES11Ext_glIsFramebufferOES__I(J
 /* void glBindFramebufferOES ( GLenum target, GLuint framebuffer ) */
 JNIEXPORT void JNICALL Java_android_opengl_GLES11Ext_glBindFramebufferOES__II(JNIEnv *env, jclass clazz, jint target, jint framebuffer)
 {
-	glBindFramebufferOES((GLenum)target, (GLuint)framebuffer);
+	bionic_glBindFramebuffer((GLenum)target, (GLuint)framebuffer);
 }
 
 /* void glDeleteFramebuffersOES ( GLsizei n, const GLuint *framebuffers ) */

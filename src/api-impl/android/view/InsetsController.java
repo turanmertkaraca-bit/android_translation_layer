@@ -10,6 +10,7 @@ public class InsetsController implements WindowInsetsController {
 	private final Window window;
 	private int behavior = BEHAVIOR_DEFAULT;
 	private int appearance;
+	private boolean barsHidden;
 
 	public InsetsController(Window window) {
 		this.window = window;
@@ -41,12 +42,20 @@ public class InsetsController implements WindowInsetsController {
 				getImm().showSoftInput(focus, 0);
 		}
 		window.setInsetsVisible(types & ~WindowInsets.Type.ime(), true);
+		if ((types & (WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars())) != 0 && barsHidden) {
+			barsHidden = false;
+			window.getDecorView().setWindowFullscreen(false);
+		}
 	}
 
 	public void hide(@InsetsType int types) {
 		if ((types & WindowInsets.Type.ime()) != 0)
 			getImm().hideSoftInputFromWindow(window.getDecorView().getWindowToken(), 0);
 		window.setInsetsVisible(types & ~WindowInsets.Type.ime(), false);
+		if ((types & (WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars())) != 0 && !barsHidden) {
+			barsHidden = true;
+			window.getDecorView().setWindowFullscreen(true);
+		}
 	}
 
 	private android.view.inputmethod.InputMethodManager getImm() {

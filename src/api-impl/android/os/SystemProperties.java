@@ -121,29 +121,24 @@ public class SystemProperties {
 	}
 
 	public static String get(String prop) {
-		android.util.Log.i("SystemProperties", "Grabbing String prop " + prop);
 		return properties.getProperty(prop);
 	}
 
 	public static String get(String prop, String def) {
-		android.util.Log.i("SystemProperties", "Grabbing String prop " + prop + ", default " + def);
 		return properties.getProperty(prop, def);
 	}
 
 	public static boolean getBoolean(String prop, boolean def) {
-		android.util.Log.i("SystemProperties", "Grabbing boolean prop " + prop + ", default " + def);
 		String val = properties.getProperty(prop);
 		return val == null ? def : Boolean.parseBoolean(val);
 	}
 
 	public static int getInt(String prop, int def) {
-		android.util.Log.i("SystemProperties", "Grabbing int prop " + prop + ", default " + def);
 		String val = properties.getProperty(prop);
 		return val == null ? def : Integer.parseInt(val);
 	}
 
 	public static long getLong(String prop, long def) {
-		android.util.Log.i("SystemProperties", "Grabbing long prop " + prop + ", default " + def);
 		String val = properties.getProperty(prop);
 		return val == null ? def : Long.parseLong(val);
 	}

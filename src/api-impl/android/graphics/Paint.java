@@ -58,6 +58,16 @@ public class Paint {
 		copyJavaState(paint);
 	}
 
+	@Override
+	protected void finalize() throws Throwable {
+		try {
+			if (paint != 0)
+				native_recycle(paint);
+		} finally {
+			super.finalize();
+		}
+	}
+
 	/* AOSP hands them to the text shaper; ATL keeps them for the getters (Pango uses the default locale) */
 	private LocaleList text_locales;
 	private String font_feature_settings;

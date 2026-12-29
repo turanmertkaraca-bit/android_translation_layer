@@ -45,6 +45,20 @@ public class RenderNode {
 	private native long nativeClip(long node, float left, float top, float right, float bottom);
 	private native long nativeStretch(long node, float width, float height, float stretchX, float stretchY);
 	protected native void nativeUnref(long node);
+
+	@Override
+	protected void finalize() throws Throwable {
+		try {
+			if (render_node != 0)
+				nativeUnref(render_node);
+			if (transformed_node != 0)
+				nativeUnref(transformed_node);
+			render_node = 0;
+			transformed_node = 0;
+		} finally {
+			super.finalize();
+		}
+	}
 	private native long nativeAddStubNode(long snapshot);
 	private native long nativeCreateEmpyNode();
 	/* the clip, transforms and alpha of android.graphics.RenderNode; returns a new node */

@@ -405,8 +405,15 @@ public class Window {
 	}
 
 	public void setFlags(int flags, int mask) {
+		int oldFlags = params.flags;
 		forcedWindowFlags |= mask;
 		params.flags = (params.flags & ~mask) | (flags & mask);
+		if (decorView != null) {
+			if (((oldFlags ^ params.flags) & WindowManager.LayoutParams.FLAG_FULLSCREEN) != 0)
+				decorView.setWindowFullscreen((params.flags & WindowManager.LayoutParams.FLAG_FULLSCREEN) != 0);
+			if (((oldFlags ^ params.flags) & WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0)
+				decorView.setKeepScreenOn((params.flags & WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0);
+		}
 		dispatchWindowAttributesChanged(params);
 	}
 

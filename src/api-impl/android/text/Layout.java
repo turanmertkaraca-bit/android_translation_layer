@@ -76,6 +76,25 @@ public class Layout {
 
 	/* the Pango layout(s) of the text [start, end) of source; the spans keep their offsets in source, as AOSP hands
 	 * source and its offsets to the spans */
+	@Override
+	protected void finalize() throws Throwable {
+		try {
+			if (paras != null) {
+				for (Para p : paras) {
+					if (p.layout != 0)
+						native_free(p.layout);
+					p.layout = 0;
+				}
+			} else if (layout != 0) {
+				native_free(layout);
+			}
+			layout = 0;
+			paras = null;
+		} finally {
+			super.finalize();
+		}
+	}
+
 	private void build(CharSequence source, int start, int end, int width) {
 		this.text = source != null ? source.subSequence(start, end).toString() : "";
 		this.width = width;
@@ -744,12 +763,15 @@ public class Layout {
 		if (measure.paras == null) {
 			width = native_get_desired_width(measure.layout);
 			native_free(measure.layout);
+			measure.layout = 0;
 			return width;
 		}
 		for (Para p : measure.paras) {
 			width = Math.max(width, p.x + p.firstIndent + native_get_desired_width(p.layout)); // Pango ignores the indent without a width
 			native_free(p.layout);
+			p.layout = 0;
 		}
+		measure.layout = 0;
 		return width;
 	}
 

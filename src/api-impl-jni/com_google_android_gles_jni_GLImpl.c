@@ -8,6 +8,10 @@
 
 #include "generated_headers/com_google_android_gles_jni_GLImpl.h"
 
+/* GLES 1.x OES pointer entry points (android_opengl_GLES1.h) for the offset overloads of GLImpl */
+void glMatrixIndexPointerOES(GLint size, GLenum type, GLsizei stride, const void *pointer);
+void glWeightPointerOES(GLint size, GLenum type, GLsizei stride, const void *pointer);
+
 JNIEXPORT jstring JNICALL Java_com_google_android_gles_1jni_GLImpl__1glGetString(JNIEnv *env, jobject this, jint name)
 {
 	const char *chars = (const char *)glGetString((GLenum)name);
@@ -87,4 +91,14 @@ JNIEXPORT void JNICALL Java_com_google_android_gles_1jni_GLImpl_glDisableClientS
 JNIEXPORT void JNICALL Java_com_google_android_gles_1jni_GLImpl_glColor4f(JNIEnv *env, jobject this, jfloat red, jfloat green, jfloat blue, jfloat alpha)
 {
 	glColor4f((GLfloat)red, (GLfloat)green, (GLfloat)blue, (GLfloat)alpha);
+}
+
+JNIEXPORT void JNICALL Java_com_google_android_gles_1jni_GLImpl_glMatrixIndexPointerOES__IIII(JNIEnv *env, jobject this, jint size, jint type, jint stride, jint offset)
+{
+	glMatrixIndexPointerOES((GLint)size, (GLenum)type, (GLsizei)stride, (const void *)(intptr_t)offset);
+}
+
+JNIEXPORT void JNICALL Java_com_google_android_gles_1jni_GLImpl_glWeightPointerOES__IIII(JNIEnv *env, jobject this, jint size, jint type, jint stride, jint offset)
+{
+	glWeightPointerOES((GLint)size, (GLenum)type, (GLsizei)stride, (const void *)(intptr_t)offset);
 }

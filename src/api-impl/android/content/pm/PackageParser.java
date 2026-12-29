@@ -633,6 +633,12 @@ public class PackageParser {
 	public boolean collectCertificates(Package pkg, int flags) {
 		pkg.mSignatures = null;
 
+		/* A v2/v3 signing block is read from the archive footer without opening the (up to hundreds of MB)
+		 * APK as a JarFile and verifying its manifest; v1-only APKs fall back to the JarFile path below. */
+		if ((flags & PARSE_IS_SYSTEM) == 0 && System.getenv("ATL_VALIDATE_CERTS") == null
+		    && collectSigningBlockCertificates(pkg))
+			return true;
+
 		WeakReference<byte[]> readBufferRef;
 		byte[] readBuffer = null;
 		synchronized (mSync) {

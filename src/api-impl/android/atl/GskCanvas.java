@@ -14,10 +14,16 @@ import java.util.BitSet;
 public class GskCanvas extends DisplayListCanvas {
 	public long snapshot;
 	private int[] push_history = null;
-	/* Save states as a reusable stack of matrices: every save() used to allocate a new Matrix (and a native
-	 * matrix behind it) on each frame. The array is grown as needed and each level is reset on save. */
+	/* Save states as a reusable stack of matrices, tracked lazily: most canvases never transform or ask for
+	 * the matrix, so a save() only records a level and a Matrix (native graphene_matrix) is created at the first
+	 * translate/rotate/scale/concat/getMatrix() that needs one. The array is grown as needed. */
 	private Matrix[] state_stack = new Matrix[16];
+	private boolean[] state_matrix_set = new boolean[16];
 	private int state_depth = 1;
+	/* scratch objects for shader/clip draws, allocated lazily (simple canvases never need them) */
+	private Matrix scratchMatrix;
+	private Matrix scratchInverse;
+	private RectF scratchRect;
 	/* the save levels that saveLayer() opened as an isolated GSK layer, and how many are open */
 	private BitSet layer_levels = new BitSet();
 	private int layers = 0;
@@ -41,9 +47,32 @@ public class GskCanvas extends DisplayListCanvas {
 	@Export
 	public GskCanvas(long snapshot) {
 		this.snapshot = snapshot;
-		state_stack[0] = new Matrix();
 		/* the unit of a GTK snapshot is a logical pixel, which ATL gives the device density */
 		setDensity(android.util.DisplayMetrics.DENSITY_DEVICE);
+	}
+
+	/* the Matrix of the current save level, materialized from the nearest enclosing level (or identity) */
+	private Matrix currentMatrix() {
+		int level = state_depth - 1;
+		if (!state_matrix_set[level]) {
+			int parent = level - 1;
+			while (parent >= 0 && !state_matrix_set[parent])
+				parent--;
+			Matrix matrix = state_stack[level];
+			if (parent < 0) {
+				if (matrix == null)
+					state_stack[level] = new Matrix();
+				else
+					matrix.reset();
+			} else {
+				if (matrix == null)
+					state_stack[level] = new Matrix(state_stack[parent]);
+				else
+					matrix.set(state_stack[parent]);
+			}
+			state_matrix_set[level] = true;
+		}
+		return state_stack[level];
 	}
 
 	/* ATL_SNAPSHOT_CHECK set: finishRecording() reports the first draw of each class that left saves or clips open.
@@ -92,13 +121,12 @@ public class GskCanvas extends DisplayListCanvas {
 	public int save() {
 		native_save(snapshot);
 		int level = state_depth;
-		if (level >= state_stack.length)
-			state_stack = Arrays.copyOf(state_stack, state_stack.length * 2);
-		Matrix previous = state_stack[level - 1];
-		if (state_stack[level] == null)
-			state_stack[level] = new Matrix(previous);
-		else
-			state_stack[level].set(previous);
+		if (level >= state_stack.length) {
+			int length = state_stack.length * 2;
+			state_stack = Arrays.copyOf(state_stack, length);
+			state_matrix_set = Arrays.copyOf(state_matrix_set, length);
+		}
+		state_matrix_set[level] = false;
 		state_depth++;
 		return state_depth - 1;
 	}
@@ -181,6 +209,11 @@ public class GskCanvas extends DisplayListCanvas {
 	 * the coverage, drawn opaque, child = the drawing. Only inside saveLayer() or a bitmap; elsewhere the GSK
 	 * background is the whole window, not the surface of the view, and the drawing stays SRC_OVER as before.
 	 * The separable blend modes (MULTIPLY, SCREEN, ...) stay SRC_OVER as well. */
+	/* cheap gate checked before callers build the two capturing lambdas */
+	private boolean mayComposite(Paint paint) {
+		return !compositing && (layers > 0 || offscreen) && compositeOp(paint) >= 0;
+	}
+
 	protected boolean drawComposited(Paint paint, Drawing coverage, Drawing drawing) {
 		int op;
 		if (compositing || (layers == 0 && !offscreen) || (op = compositeOp(paint)) < 0 || !native_pushComposite(snapshot, op))
@@ -225,32 +258,38 @@ public class GskCanvas extends DisplayListCanvas {
 	@Override
 	public void translate(float dx, float dy) {
 		native_translate(snapshot, dx, dy);
-		state_stack[state_depth - 1].preTranslate(dx, dy);
+		currentMatrix().preTranslate(dx, dy);
 	}
 
 	@Override
 	public void rotate(float degrees) {
 		native_rotate(snapshot, degrees);
-		state_stack[state_depth - 1].preRotate(degrees);
+		currentMatrix().preRotate(degrees);
 	}
 
 	@Override
 	public void scale(float sx, float sy) {
 		native_scale(snapshot, sx, sy);
-		state_stack[state_depth - 1].preScale(sx, sy);
+		currentMatrix().preScale(sx, sy);
 	}
 
 	@Override
 	public void concat(Matrix matrix) {
 		if (matrix != null) {
 			native_concat(snapshot, matrix.native_instance);
-			state_stack[state_depth - 1].preConcat(matrix);
+			currentMatrix().preConcat(matrix);
 		}
 	}
 
 	@Override
 	public void getMatrix(Matrix matrix) {
-		matrix.set(state_stack[state_depth - 1]);
+		int level = state_depth - 1;
+		while (level >= 0 && !state_matrix_set[level])
+			level--;
+		if (level < 0)
+			matrix.reset();
+		else
+			matrix.set(state_stack[level]);
 	}
 
 	@Override
@@ -274,9 +313,10 @@ public class GskCanvas extends DisplayListCanvas {
 		else if (push_history.length <= save_count)
 			push_history = Arrays.copyOf(push_history, save_count + 1);
 		push_history[save_count]++;
-		RectF bounds = new RectF();
-		path.computeBounds(bounds, true);
-		return path.isInverseFillType() || !bounds.isEmpty();
+		if (scratchRect == null)
+			scratchRect = new RectF();
+		path.computeBounds(scratchRect, true);
+		return path.isInverseFillType() || !scratchRect.isEmpty();
 	}
 
 	@Override
@@ -285,7 +325,7 @@ public class GskCanvas extends DisplayListCanvas {
 		 * bitmaps it has recycled internally) */
 		if (!bitmap.isPremultiplied() && bitmap.getConfig() == Bitmap.Config.ARGB_8888 && bitmap.hasAlpha())
 			throw new RuntimeException("Canvas: trying to use a non-premultiplied bitmap " + bitmap);
-		if (drawComposited(paint, p -> native_drawRect(snapshot, dst.left, dst.top, dst.right, dst.bottom, p.paint), p -> drawBitmap(bitmap, src, dst, p)))
+		if (mayComposite(paint) && drawComposited(paint, p -> native_drawRect(snapshot, dst.left, dst.top, dst.right, dst.bottom, p.paint), p -> drawBitmap(bitmap, src, dst, p)))
 			return;
 		/* under the bitmap's lock: another thread may change its pixels meanwhile (see Bitmap) */
 		synchronized (bitmap) {
@@ -301,18 +341,26 @@ public class GskCanvas extends DisplayListCanvas {
 	 * has no shader or the shader is not supported.
 	 */
 	private boolean fillWithShader(float left, float top, float right, float bottom, Paint paint) {
-		if (paint != null && paint.getStyle() == Paint.Style.FILL && paint.getShader() instanceof BitmapShader) {
+		if (paint == null || paint.getStyle() != Paint.Style.FILL || paint.getShader() == null)
+			return false;
+		if (scratchMatrix == null) {
+			scratchMatrix = new Matrix();
+			scratchInverse = new Matrix();
+			scratchRect = new RectF();
+		}
+		if (paint.getShader() instanceof BitmapShader) {
 			/* the bitmap, mapped by the shader's local matrix (AOSP SkBitmapProcShader); outside the bitmap
 			 * each axis follows its TileMode. The area is mapped back into the shader's coordinates */
 			BitmapShader shader = (BitmapShader)paint.getShader();
 			if (shader.bitmap == null)
 				return false;
-			Matrix local = new Matrix();
-			RectF area = new RectF(left, top, right, bottom);
+			Matrix local = scratchMatrix;
+			RectF area = scratchRect;
+			area.set(left, top, right, bottom);
 			save();
 			clipRect(left, top, right, bottom);
 			if (shader.getLocalMatrix(local)) {
-				Matrix inverse = new Matrix();
+				Matrix inverse = scratchInverse;
 				if (!local.invert(inverse)) {
 					restore();
 					return true;
@@ -327,16 +375,17 @@ public class GskCanvas extends DisplayListCanvas {
 			restore();
 			return true;
 		}
-		if (paint == null || paint.getStyle() != Paint.Style.FILL || !(paint.getShader() instanceof LinearGradient))
+		if (!(paint.getShader() instanceof LinearGradient))
 			return false;
 		LinearGradient gradient = (LinearGradient)paint.getShader();
 		/* AOSP Shader.setLocalMatrix(): the gradient is defined in the coordinates the local matrix maps
 		 * to the canvas; the area is mapped back into them. A local matrix that cannot be inverted draws nothing */
-		Matrix local = new Matrix();
+		Matrix local = scratchMatrix;
 		boolean has_local = gradient.getLocalMatrix(local);
-		RectF area = new RectF(left, top, right, bottom);
+		RectF area = scratchRect;
+		area.set(left, top, right, bottom);
 		if (has_local) {
-			Matrix inverse = new Matrix();
+			Matrix inverse = scratchInverse;
 			if (!local.invert(inverse))
 				return true;
 			inverse.mapRect(area);
@@ -377,17 +426,20 @@ public class GskCanvas extends DisplayListCanvas {
 
 	@Override
 	public void drawPath(Path path, Paint paint) {
-		if (path != null && drawComposited(paint, p -> drawPath(path, p), p -> drawPath(path, p)))
+		if (path != null && mayComposite(paint) && drawComposited(paint, p -> drawPath(path, p), p -> drawPath(path, p)))
 			return;
 		if (path != null && paint != null && paint.getShader() != null) {
-			RectF bounds = new RectF();
+			if (scratchRect == null)
+				scratchRect = new RectF();
+			RectF bounds = scratchRect;
 			path.computeBounds(bounds, true);
 			/* an inverse fill covers everything outside the path (same extent as Canvas.drawPaint()) */
 			if (path.isInverseFillType())
 				bounds.set(-100000, -100000, 100000, 100000);
+			float l = bounds.left, t = bounds.top, r = bounds.right, b = bounds.bottom;
 			save();
 			clipPath(path);
-			boolean drawn = fillWithShader(bounds.left, bounds.top, bounds.right, bounds.bottom, paint);
+			boolean drawn = fillWithShader(l, t, r, b, paint);
 			restore();
 			if (drawn)
 				return;
@@ -398,7 +450,7 @@ public class GskCanvas extends DisplayListCanvas {
 
 	@Override
 	public void drawRect(float left, float top, float right, float bottom, Paint paint) {
-		if (drawComposited(paint, p -> drawRect(left, top, right, bottom, p), p -> drawRect(left, top, right, bottom, p)))
+		if (mayComposite(paint) && drawComposited(paint, p -> drawRect(left, top, right, bottom, p), p -> drawRect(left, top, right, bottom, p)))
 			return;
 		/* without a layer (or GTK < 4.22) a Porter-Duff mode is left out, see drawComposited() */
 		if (!compositing && !drawsBlendMode() && paint != null && paint.getXfermode() != null && paint.getBlendMode() != BlendMode.SRC_OVER)
@@ -421,7 +473,7 @@ public class GskCanvas extends DisplayListCanvas {
 			new Exception("drawText: text is null; stack trace:").printStackTrace();
 			return;
 		}
-		if (drawComposited(paint, p -> drawText(text, x, y, p), p -> drawText(text, x, y, p)))
+		if (mayComposite(paint) && drawComposited(paint, p -> drawText(text, x, y, p), p -> drawText(text, x, y, p)))
 			return;
 		native_drawText(snapshot, text, x, y, paint != null ? paint.paint : default_paint.paint);
 	}
@@ -429,14 +481,14 @@ public class GskCanvas extends DisplayListCanvas {
 	@Override
 	public void drawGlyphs(int[] glyphIds, int glyphIdOffset, float[] positions, int positionOffset, int glyphCount, android.graphics.fonts.Font font, Paint paint) {
 		checkGlyphs(glyphIds, glyphIdOffset, positions, positionOffset, glyphCount, font, paint);
-		if (drawComposited(paint, p -> drawGlyphs(glyphIds, glyphIdOffset, positions, positionOffset, glyphCount, font, p), p -> drawGlyphs(glyphIds, glyphIdOffset, positions, positionOffset, glyphCount, font, p)))
+		if (mayComposite(paint) && drawComposited(paint, p -> drawGlyphs(glyphIds, glyphIdOffset, positions, positionOffset, glyphCount, font, p), p -> drawGlyphs(glyphIds, glyphIdOffset, positions, positionOffset, glyphCount, font, p)))
 			return;
 		native_drawGlyphs(snapshot, glyphIds, glyphIdOffset, positions, positionOffset, glyphCount, font.getFamilyName(), font.getStyle().getWeight(), font.getStyle().getSlant(), paint.paint);
 	}
 
 	@Override
 	public void drawLine(float startX, float startY, float stopX, float stopY, Paint paint) {
-		if (drawComposited(paint, p -> drawLine(startX, startY, stopX, stopY, p), p -> drawLine(startX, startY, stopX, stopY, p)))
+		if (mayComposite(paint) && drawComposited(paint, p -> drawLine(startX, startY, stopX, stopY, p), p -> drawLine(startX, startY, stopX, stopY, p)))
 			return;
 		native_drawLine(snapshot, startX, startY, stopX, stopY, paint != null ? paint.paint : default_paint.paint);
 	}
@@ -445,14 +497,14 @@ public class GskCanvas extends DisplayListCanvas {
 	public void drawLines(float[] points, int offset, int count, Paint paint) {
 		if (offset + count < 0 /* overflow */ || offset + count > points.length)
 			throw new ArrayIndexOutOfBoundsException();
-		if (drawComposited(paint, p -> drawLines(points, offset, count, p), p -> drawLines(points, offset, count, p)))
+		if (mayComposite(paint) && drawComposited(paint, p -> drawLines(points, offset, count, p), p -> drawLines(points, offset, count, p)))
 			return;
 		native_drawLines(snapshot, points, offset, count, paint != null ? paint.paint : default_paint.paint);
 	}
 
 	@Override
 	public void drawRoundRect(float left, float top, float right, float bottom, float rx, float ry, Paint paint) {
-		if (drawComposited(paint, p -> drawRoundRect(left, top, right, bottom, rx, ry, p), p -> drawRoundRect(left, top, right, bottom, rx, ry, p)))
+		if (mayComposite(paint) && drawComposited(paint, p -> drawRoundRect(left, top, right, bottom, rx, ry, p), p -> drawRoundRect(left, top, right, bottom, rx, ry, p)))
 			return;
 		/* the native rounded rectangle has no dashed outline */
 		if (paint != null && (paint.getShader() != null || (paint.getPathEffect() instanceof DashPathEffect && paint.getStyle() != Paint.Style.FILL))) {

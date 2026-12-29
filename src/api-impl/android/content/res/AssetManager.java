@@ -701,13 +701,28 @@ public final class AssetManager implements AutoCloseable {
 	public static void extractFromAPK(String apk_resource_path, String path, String target) throws IOException {
 		String[] apk_paths = apk_resource_path.split(":");
 		if (path.endsWith("/")) { // directory
+			/* One JarFile pass for the whole directory and no recursive per-file call: every recursive call
+			 * reopened the (large) APK and parsed its central directory again, which cost about a second on
+			 * app start with dozens of native libraries. */
+			Path base = Paths.get(Environment.getExternalStorageDirectory().getPath());
 			for (String apk_path : apk_paths) {
-				try (JarFile apk = new JarFile(apk_path, false)) {
+				File apk_file = new File(apk_path);
+				long apk_mtime = apk_file.lastModified();
+				try (JarFile apk = new JarFile(apk_file, false)) {
 					Enumeration<JarEntry> entries = apk.entries();
 					while (entries.hasMoreElements()) {
 						JarEntry entry = entries.nextElement();
-						if (entry.getName().startsWith(path)) {
-							extractFromAPK(apk_path, entry.getName(), entry.getName().replace(path, target));
+						String name = entry.getName();
+						if (entry.isDirectory() || !name.startsWith(path))
+							continue;
+						Path file = base.resolve(name.replace(path, target));
+						if (Files.exists(file) && Files.getLastModifiedTime(file).toMillis() >= apk_mtime)
+							continue;
+						try (InputStream inputStream = apk.getInputStream(entry)) {
+							if (inputStream != null) {
+								Files.createDirectories(file.getParent());
+								Files.copy(inputStream, file, StandardCopyOption.REPLACE_EXISTING);
+							}
 						}
 					}
 				}

@@ -1209,6 +1209,7 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1measure(JNIEnv *env, jobje
 	int width = -1;
 	int height = -1;
 	GtkWidget *widget = gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr)));
+	atl_flush_pending_label_content(widget);
 	int width_spec_size = width_spec & ~MEASURE_SPEC_MASK;
 	int height_spec_size = height_spec & ~MEASURE_SPEC_MASK;
 	int width_spec_mode = width_spec & MEASURE_SPEC_MASK;
@@ -1573,34 +1574,37 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1drawContent(JNIEnv *env, j
 	gtk_widget_snapshot_child(&wrapper->parent_instance, wrapper->child, snapshot);
 }
 
-JNIEXPORT void JNICALL Java_android_view_View_nativeSetFullscreen(JNIEnv *env, jobject this, jlong widget_ptr, jboolean fullscreen)
+static void apply_window_fullscreen(GtkWidget *widget, gboolean fullscreen)
 {
-	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
 	GtkWindow *window = GTK_WINDOW(gtk_widget_get_native(widget));
-	if (!window) // not attached to a window
+	if (!window)
 		return;
 	if (fullscreen) {
-		if (gtk_window_is_maximized(window)) {
-			gtk_window_fullscreen(window);
-			g_object_set_data(G_OBJECT(window), "atl-fullscreen-by-flags", GINT_TO_POINTER(1));
-			// Android apps expect the fullscreen to happen immediately, so we need to mock the fullscreened window size
-			if (ATL_IS_ANDROID_LAYOUT(gtk_widget_get_layout_manager(widget))) {
-				AndroidLayout *layout = ATL_ANDROID_LAYOUT(gtk_widget_get_layout_manager(widget));
-				GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(window));
-				GdkDisplay *display = gdk_surface_get_display(surface);
-				GdkMonitor *monitor = gdk_display_get_monitor_at_surface(display, surface);
-				GdkRectangle geometry;
-				gdk_monitor_get_geometry(monitor, &geometry);
-				// check if fullscreen is slightly larger than the window, if so, we can safely mock the new size
-				if (layout->real_width <= geometry.width && layout->real_width > geometry.width - 200 && layout->real_height <= geometry.height && layout->real_height > geometry.height - 200) {
-					layout->real_width = geometry.width;
-					layout->real_height = geometry.height;
-					_SET_INT_FIELD(this, "right", geometry.width);
-					_SET_INT_FIELD(this, "bottom", geometry.height);
+		gtk_window_fullscreen(window);
+		g_object_set_data(G_OBJECT(window), "atl-fullscreen-by-flags", GINT_TO_POINTER(1));
+		// Android apps expect the fullscreen to happen immediately, so we need to mock the fullscreened window size
+		if (ATL_IS_ANDROID_LAYOUT(gtk_widget_get_layout_manager(widget))) {
+			AndroidLayout *layout = ATL_ANDROID_LAYOUT(gtk_widget_get_layout_manager(widget));
+			GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(window));
+			GdkDisplay *display = gdk_surface_get_display(surface);
+			GdkMonitor *monitor = gdk_display_get_monitor_at_surface(display, surface);
+			GdkRectangle geometry;
+			gdk_monitor_get_geometry(monitor, &geometry);
+			// check if fullscreen is slightly larger than the window, if so, we can safely mock the new size
+			if (layout->real_width <= geometry.width && layout->real_width > geometry.width - 200 && layout->real_height <= geometry.height && layout->real_height > geometry.height - 200) {
+				layout->real_width = geometry.width;
+				layout->real_height = geometry.height;
+				GtkWidget *wrapper_widget = gtk_widget_get_parent(widget);
+				if (WRAPPER_IS_WIDGET(wrapper_widget) && WRAPPER_WIDGET(wrapper_widget)->jobj) {
+					JNIEnv *env = get_jni_env();
+					jobject view = (*env)->NewLocalRef(env, WRAPPER_WIDGET(wrapper_widget)->jobj);
+					if (view) {
+						_SET_INT_FIELD(view, "right", geometry.width);
+						_SET_INT_FIELD(view, "bottom", geometry.height);
+						(*env)->DeleteLocalRef(env, view);
+					}
 				}
 			}
-		} else {
-			printf("blocking fullscreen request, because window is not maximized\n");
 		}
 	} else if (g_object_get_data(G_OBJECT(window), "atl-fullscreen-by-flags") && !getenv("ATL_FORCE_FULLSCREEN")) {
 		/* like ViewRootImpl.controlInsetsForCompatibility(): the bars come back only when the flags hid them
@@ -1608,6 +1612,24 @@ JNIEXPORT void JNICALL Java_android_view_View_nativeSetFullscreen(JNIEnv *env, j
 		g_object_set_data(G_OBJECT(window), "atl-fullscreen-by-flags", NULL);
 		gtk_window_unfullscreen(window);
 	}
+}
+
+static void on_widget_realize_apply_fullscreen(GtkWidget *widget, gpointer data)
+{
+	gboolean fullscreen = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "atl-fullscreen-pending"));
+	apply_window_fullscreen(widget, fullscreen);
+}
+
+JNIEXPORT void JNICALL Java_android_view_View_nativeSetFullscreen(JNIEnv *env, jobject this, jlong widget_ptr, jboolean fullscreen)
+{
+	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
+	g_object_set_data(G_OBJECT(widget), "atl-fullscreen-pending", GINT_TO_POINTER(fullscreen ? 1 : 0));
+	if (!g_object_get_data(G_OBJECT(widget), "atl-fullscreen-realize-handler")) {
+		g_signal_connect(widget, "realize", G_CALLBACK(on_widget_realize_apply_fullscreen), NULL);
+		g_object_set_data(G_OBJECT(widget), "atl-fullscreen-realize-handler", GINT_TO_POINTER(1));
+	}
+	if (gtk_widget_get_realized(widget))
+		apply_window_fullscreen(widget, fullscreen);
 }
 
 JNIEXPORT void JNICALL Java_android_view_View_native_1setTooltipText(JNIEnv *env, jobject this, jlong widget_ptr, jstring tooltip_jstr)

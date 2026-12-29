@@ -411,8 +411,16 @@ JNIEXPORT jfloat JNICALL Java_android_text_Layout_native_1get_1desired_1width(JN
 	return (jfloat)width / PANGO_SCALE;
 }
 
+extern GThread *main_thread_id;
+
 JNIEXPORT void JNICALL Java_android_text_Layout_native_1free(JNIEnv *env, jclass class, jlong layout)
 {
+	if (!layout)
+		return;
 	PangoLayout *pango_layout = _PTR(layout);
-	g_object_unref(pango_layout);
+	/* finalizers run on ART's FinalizerDaemon; PangoLayouts are made and used by the main thread */
+	if (!main_thread_id || g_thread_self() == main_thread_id)
+		g_object_unref(pango_layout);
+	else
+		atl_unref_on_main_thread(pango_layout);
 }

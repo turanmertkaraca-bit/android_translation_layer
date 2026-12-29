@@ -144,7 +144,7 @@ public class EGLImpl implements EGL10 {
 	public boolean eglSwapInterval(EGLDisplay display, int interval) {
 		return native_eglSwapInterval(display.native_egl_display, interval);
 	}
-	public int eglGetError() { return EGL_SUCCESS; } // don't let yourself get fooled, this is also a stub :P
+	public int eglGetError() { return native_eglGetError(); }
 
 	/* AOSP EGLImpl.eglGetCurrentSurface()/eglQueryContext()/eglQuerySurface() (com_google_android_gles_jni_EGLImpl.cpp):
 	 * straight to the EGL functions */

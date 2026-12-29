@@ -271,14 +271,17 @@ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawLinearGradient(JNI
 	if (paint->use_color_filter)
 		gtk_snapshot_push_color_matrix(snapshot, &paint->color_matrix, &paint->color_offset);
 	/* the shader output is modulated by the paint's alpha */
-	gtk_snapshot_push_opacity(snapshot, paint->color.alpha);
+	bool push_alpha = paint->color.alpha < 1.f;
+	if (push_alpha)
+		gtk_snapshot_push_opacity(snapshot, paint->color.alpha);
 	if (x0 == x1 && y0 == y1) /* degenerate gradient: use the last color, like Skia does for CLAMP */
 		gtk_snapshot_append_color(snapshot, &stops[n_stops - 1].color, &bounds);
 	else if (repeat)
 		gtk_snapshot_append_repeating_linear_gradient(snapshot, &bounds, &GRAPHENE_POINT_INIT(x0, y0), &GRAPHENE_POINT_INIT(x1, y1), stops, n_stops);
 	else
 		gtk_snapshot_append_linear_gradient(snapshot, &bounds, &GRAPHENE_POINT_INIT(x0, y0), &GRAPHENE_POINT_INIT(x1, y1), stops, n_stops);
-	gtk_snapshot_pop(snapshot);
+	if (push_alpha)
+		gtk_snapshot_pop(snapshot);
 	if (paint->use_color_filter)
 		gtk_snapshot_pop(snapshot);
 	g_free(stops);

@@ -298,23 +298,23 @@ extern GThread *main_thread_id;
 static void post_node(GtkWidget *view, GskRenderNode *node)
 {
 	SurfaceViewWidget *surface_view_widget = SURFACE_VIEW_WIDGET(gtk_widget_get_first_child(view));
-	static GType renderer_type = 0;
-	if (!renderer_type) {
+	/* one realized renderer for all posted software SurfaceView frames, like a real display list renderer
+	 * (creating and realizing a GskRenderer per frame allocated GL/GSK state on every unlockCanvasAndPost) */
+	static GskRenderer *renderer = NULL;
+	if (!renderer) {
 		// Use same renderer type as for onscreen rendering.
 		GdkSurface *surface = gdk_surface_new_toplevel(gdk_display_get_default());
-		GskRenderer *renderer = gsk_renderer_new_for_surface(surface);
-		renderer_type = G_OBJECT_TYPE(renderer);
-		gsk_renderer_unrealize(renderer);
-		g_object_unref(renderer);
+		GskRenderer *probe = gsk_renderer_new_for_surface(surface);
+		GType renderer_type = G_OBJECT_TYPE(probe);
+		gsk_renderer_unrealize(probe);
+		g_object_unref(probe);
 		gdk_surface_destroy(surface);
+		renderer = g_object_new(renderer_type, NULL);
+		gsk_renderer_realize(renderer, NULL, NULL);
 	}
-	GskRenderer *renderer = g_object_new(renderer_type, NULL);
-	gsk_renderer_realize(renderer, NULL, NULL);
 	graphene_rect_t bounds = GRAPHENE_RECT_INIT(0, 0, gtk_widget_get_width(view), gtk_widget_get_height(view));
 	GdkTexture *texture = gsk_renderer_render_texture(renderer, node, &bounds);
 	gsk_render_node_unref(node);
-	gsk_renderer_unrealize(renderer);
-	g_object_unref(renderer);
 
 	surface_view_widget_set_texture(surface_view_widget, texture, FALSE);
 }
@@ -347,6 +347,6 @@ JNIEXPORT void JNICALL Java_android_view_SurfaceView_native_1postSnapshot(JNIEnv
 		struct posted_node *p = g_new(struct posted_node, 1);
 		p->view = g_object_ref(view);
 		p->node = node;
-		g_idle_add(post_node_idle, p);
+		g_idle_add_full(G_PRIORITY_HIGH_IDLE + 5, post_node_idle, p, NULL);
 	}
 }

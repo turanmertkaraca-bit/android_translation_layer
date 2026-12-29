@@ -584,9 +584,11 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
 		linkSpans = text.getSpans(0, text.length(), ClickableSpan.class);
 		/* AOSP MeasuredParagraph/TextLine: a paragraph is split at the transitions of its MetricAffectingSpans; the
 		 * last ReplacementSpan of a run replaces it, getSize() and draw() are called per run */
-		ReplacementSpan[] runSpan = new ReplacementSpan[text.length()];
-		int[] runEnd = new int[text.length()];
+		ReplacementSpan[] runSpan = null;
+		int[] runEnd = null;
 		if (text.getSpans(0, text.length(), ReplacementSpan.class).length > 0) {
+			runSpan = new ReplacementSpan[text.length()];
+			runEnd = new int[text.length()];
 			for (int p = 0, pend; p < text.length(); p = pend) {
 				pend = TextUtils.indexOf(text, '\n', p, text.length());
 				pend = pend < 0 ? text.length() : pend + 1;
@@ -689,7 +691,7 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
 					}
 					continue;
 				}
-				if (runSpan[i] != null) {
+				if (runSpan != null && runSpan[i] != null) {
 					TextPaint wp = replacementPaint(text, i, runEnd[i], false);
 					Paint.FontMetricsInt fm = wp.getFontMetricsInt();
 					int width = runSpan[i].getSize(wp, text, i, runEnd[i], fm);
@@ -702,7 +704,14 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
 					continue;
 				}
 				char c = text.charAt(i);
-				markup.append(c == '&' ? "&amp;" : c == '<' ? "&lt;" : c == '>' ? "&gt;" : String.valueOf(c));
+				if (c == '&')
+					markup.append("&amp;");
+				else if (c == '<')
+					markup.append("&lt;");
+				else if (c == '>')
+					markup.append("&gt;");
+				else
+					markup.append(c);
 				plain++;
 			}
 			markup.append(close);

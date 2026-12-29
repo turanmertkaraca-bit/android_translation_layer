@@ -130,6 +130,8 @@ static gboolean release_direct_egl_window(gpointer data)
 	g_clear_signal_handler(&native_window->resize_handler, native_window->surface_view_widget);
 	if (native_window->wayland_display) {
 		wl_egl_window_destroy((struct wl_egl_window *)native_window->egl_window);
+		if (native_window->wayland_subsurface)
+			wl_subsurface_destroy(native_window->wayland_subsurface);
 		wl_surface_destroy(native_window->wayland_surface);
 	} else if (native_window->x11_display) {
 		XDestroyWindow(native_window->x11_display, native_window->egl_window);
@@ -674,7 +676,6 @@ int32_t ANativeWindow_getBuffersDefaultDataSpace(ANativeWindow *window)
 void wl_registry_global_handler(void *data, struct wl_registry *registry, uint32_t name, const char *interface, uint32_t version)
 {
 	struct wl_subcompositor **subcompositor = data;
-	printf("interface: '%s', version: %u, name: %u\n", interface, version, name);
 	if (!strcmp(interface, "wl_subcompositor")) {
 		*subcompositor = wl_registry_bind(registry, name, &wl_subcompositor_interface, 1);
 	}
@@ -690,7 +691,6 @@ void wl_registry_global_handler_compositor(void *data, struct wl_registry *regis
 
 void wl_registry_global_remove_handler(void *data, struct wl_registry *registry, uint32_t name)
 {
-	printf("removed: %u\n", name);
 }
 
 static void on_resize(GtkWidget *self, gint width, gint height, ANativeWindow *native_window)
@@ -773,10 +773,6 @@ static gboolean direct_egl_window(void *data)
 	pos.x += off_x;
 	pos.y += off_y;
 
-	printf("XXXXX: SurfaceView widget: %p (%s), width: %d, height: %d\n", surface_view_widget, gtk_widget_get_name(surface_view_widget), width, height);
-	printf("XXXXX: SurfaceView widget: x: %lf, y: %lf\n", pos.x, pos.y);
-	printf("XXXXX: native offset: x: %lf, y: %lf\n", off_x, off_y);
-
 	GdkDisplay *display = gtk_root_get_display(GTK_ROOT(window));
 
 	if (GDK_IS_WAYLAND_DISPLAY(display)) {
@@ -787,9 +783,10 @@ static gboolean direct_egl_window(void *data)
 			struct wl_registry *wl_registry = wl_display_get_registry(wl_display);
 			wl_registry_add_listener(wl_registry, &wl_registry_listener, &wl_subcompositor);
 			wl_display_roundtrip(wl_display);
-			printf("XXX: wl_subcompositor: %p\n", wl_subcompositor);
 		}
 
+		if (!wl_compositor || !wl_subcompositor)
+			return FALSE;
 		struct wl_surface *toplevel_surface = gdk_wayland_surface_get_wl_surface(gtk_native_get_surface(GTK_NATIVE(window)));
 
 		struct wl_surface *wayland_surface = wl_compositor_create_surface(wl_compositor);
@@ -798,10 +795,9 @@ static gboolean direct_egl_window(void *data)
 		wl_subsurface_set_desync(subsurface);
 		wl_subsurface_set_position(subsurface, pos.x, pos.y);
 
-#if (GTK_MAJOR_VERSION >= 4 && GTK_MINOR_VERSION >= 22)
-		/* in Gtk 4.22+ we are able to do hole punching */
-		wl_subsurface_place_below(subsurface, toplevel_surface);
-#endif
+		/* Subsurfaces are composited above their parent by the Wayland protocol; wl_subsurface.place_below()
+		 * only accepts a sibling subsurface, not the parent surface itself (passing the toplevel made the
+		 * compositor disconnect with a protocol error). */
 
 		struct wl_region *empty_region = wl_compositor_create_region(wl_compositor);
 		wl_surface_set_input_region(wayland_surface, empty_region);
@@ -811,7 +807,8 @@ static gboolean direct_egl_window(void *data)
 		native_window->egl_window = (EGLNativeWindowType)egl_window;
 		native_window->wayland_display = wl_display;
 		native_window->wayland_surface = wayland_surface;
-		printf("EGL::: wayland_surface: %p\n", wayland_surface);
+		native_window->wayland_subsurface = subsurface;
+		native_window->direct_egl = TRUE;
 	} else if (GDK_IS_X11_DISPLAY(display)) {
 		/* X11 support is deprecated, which means that if we decide to switch to Gtk 5 we will lose the ability to run ATL on X11.
 		 * for now, silence the warnings */
@@ -823,7 +820,6 @@ static gboolean direct_egl_window(void *data)
 
 		/* Check if we support EGL */
 		if (gdk_x11_display_get_egl_version(display, &major, &minor)) {
-			printf("XXX: EGL version: %d.%d\n", major, minor);
 		} else {
 			fprintf(stderr, "ANativeWindow_fromSurface: crashing here;\n"
 			                "The GTK X11 context was made using GLX, which isn't and won't be supported\n"
@@ -862,6 +858,7 @@ static gboolean direct_egl_window(void *data)
 		XDestroyRegion(region);
 
 		native_window->egl_window = (EGLNativeWindowType)x11_window;
+		native_window->direct_egl = TRUE;
 
 #pragma GCC diagnostic pop
 	}
@@ -913,11 +910,10 @@ ANativeWindow *ANativeWindow_fromSurface(JNIEnv *env, jobject surface)
 	native_window->width = width;
 	native_window->height = height;
 
-	/* ATL_DIRECT_EGL: a subsurface of GTK's toplevel, made on the main thread */
-	if (getenv("ATL_DIRECT_EGL") && !run_on_main_thread(direct_egl_window, native_window)) {
-		ANativeWindow_release(native_window);
-		return NULL;
-	}
+	/* ATL_DIRECT_EGL: a subsurface of GTK's toplevel, made on the main thread; if it cannot be made (no
+	 * subcompositor, widget left the window), the normal ATL surface path still works */
+	if (getenv("ATL_DIRECT_EGL"))
+		run_on_main_thread(direct_egl_window, native_window);
 	return native_window;
 }
 
