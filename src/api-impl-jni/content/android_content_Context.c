@@ -37,8 +37,12 @@ static void monitor_changed_cb(GdkSurface *surface, GdkMonitor *monitor, jobject
 	jclass display = (*env)->FindClass(env, "android/view/Display");
 	int window_width = (*env)->GetStaticIntField(env, display, _STATIC_FIELD_ID(display, "window_width", "I"));
 	int window_height = (*env)->GetStaticIntField(env, display, _STATIC_FIELD_ID(display, "window_height", "I"));
-	int screen_width_dp = window_width > 0 ? MIN(window_width, geometry.width) : geometry.width;
-	int screen_height_dp = window_height > 0 ? MIN(window_height, geometry.height) : geometry.height;
+	int logical_display_width = 0, logical_display_height = 0;
+	gboolean rotated_display = activity_orientation_logical_display_size(&logical_display_width, &logical_display_height);
+	int display_width = rotated_display ? logical_display_width : geometry.width;
+	int display_height = rotated_display ? logical_display_height : geometry.height;
+	int screen_width_dp = window_width > 0 ? MIN(window_width, display_width) : display_width;
+	int screen_height_dp = window_height > 0 ? MIN(window_height, display_height) : display_height;
 	_SET_INT_FIELD(configuration, "screenWidthDp", screen_width_dp);
 	_SET_INT_FIELD(configuration, "screenHeightDp", screen_height_dp);
 	/* TaskFragment.computeConfigResourceOverrides(): the orientation follows the window's screen size,
@@ -215,9 +219,14 @@ static void appearance_read(void)
 JNIEXPORT void JNICALL Java_android_content_Context_native_1updateConfigFromWindow(JNIEnv *env, jclass this, jlong window_ptr, jobject config)
 {
 	GtkWidget *window = _PTR(window_ptr);
+	int width = 0, height = 0;
+	if (!activity_window_android_size(GTK_WINDOW(window), &width, &height)) {
+		width = gtk_widget_get_width(window);
+		height = gtk_widget_get_height(window);
+	}
 	jclass display = (*env)->FindClass(env, "android/view/Display");
-	(*env)->SetStaticIntField(env, display, _STATIC_FIELD_ID(display, "window_width", "I"), gtk_widget_get_width(window));
-	(*env)->SetStaticIntField(env, display, _STATIC_FIELD_ID(display, "window_height", "I"), gtk_widget_get_height(window));
+	(*env)->SetStaticIntField(env, display, _STATIC_FIELD_ID(display, "window_width", "I"), width);
+	(*env)->SetStaticIntField(env, display, _STATIC_FIELD_ID(display, "window_height", "I"), height);
 	GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(window));
 	GdkMonitor *monitor = surface ? gdk_display_get_monitor_at_surface(gtk_widget_get_display(window), surface) : NULL;
 	if (!monitor)
@@ -225,6 +234,36 @@ JNIEXPORT void JNICALL Java_android_content_Context_native_1updateConfigFromWind
 	else
 		g_object_ref(monitor);
 	monitor_changed_cb(NULL, monitor, config);
+	g_object_unref(monitor);
+}
+
+/* updates the display size and configuration (e.g. after an activity's orientation letterbox was applied) */
+void update_display_config_for_window(GtkWindow *window)
+{
+	if (!window)
+		return;
+	int width = 0, height = 0;
+	if (!activity_window_android_size(window, &width, &height)) {
+		width = gtk_widget_get_width(GTK_WIDGET(window));
+		height = gtk_widget_get_height(GTK_WIDGET(window));
+	}
+	if (width <= 0 || height <= 0)
+		return;
+	JNIEnv *env = get_jni_env();
+	jclass display = (*env)->FindClass(env, "android/view/Display");
+	(*env)->SetStaticIntField(env, display, _STATIC_FIELD_ID(display, "window_width", "I"), width);
+	(*env)->SetStaticIntField(env, display, _STATIC_FIELD_ID(display, "window_height", "I"), height);
+	(*env)->DeleteLocalRef(env, display);
+	GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(window));
+	GdkDisplay *gdk_display = gtk_widget_get_display(GTK_WIDGET(window));
+	GdkMonitor *monitor = surface ? gdk_display_get_monitor_at_surface(gdk_display, surface) : NULL;
+	if (!monitor)
+		monitor = g_list_model_get_item(gdk_display_get_monitors(gdk_display), 0);
+	else
+		g_object_ref(monitor);
+	if (!monitor)
+		return;
+	monitor_changed_cb(NULL, monitor, NULL);
 	g_object_unref(monitor);
 }
 

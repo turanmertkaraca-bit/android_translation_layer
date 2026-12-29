@@ -4,5 +4,6 @@
 #include <gtk/gtk.h>
 
 void update_config_for_window(GtkWindow *window);
+void update_display_config_for_window(GtkWindow *window);
 
 #endif // ANDROID_CONTEXT_H

@@ -1018,6 +1018,26 @@ public class Window {
 		return decorView;
 	}
 
+	/* whether the window's view tree holds a SurfaceView: a native surface has a fixed pixel size that
+	 * apps such as SDL or games render into, unlike the regular layouts that adapt to the window */
+	public boolean hasNativeSurface() {
+		return containsSurfaceView(decorView);
+	}
+
+	private static boolean containsSurfaceView(View view) {
+		if (view == null)
+			return false;
+		if (view instanceof SurfaceView)
+			return true;
+		if (view instanceof ViewGroup) {
+			ViewGroup group = (ViewGroup)view;
+			for (int i = 0; i < group.getChildCount(); i++)
+				if (containsSurfaceView(group.getChildAt(i)))
+					return true;
+		}
+		return false;
+	}
+
 	/* like PhoneWindow: the decor view gets the key first; AppCompat's KeyEventDispatcher calls this
 	 * before it hands the key to the Window.Callback (a dialog's Back, for instance) */
 	/* AOSP PhoneWindow.superDispatchTouchEvent(), superDispatchTrackballEvent(), superDispatchGenericMotionEvent():

@@ -583,6 +583,8 @@ public final class ATLLoadedApp {
 		// Activity.attach() sets it without onTitleChanged() (an activity's override may need its views, which
 		// onCreate() makes; microG's AssistantActivity does)
 		activity.atl_attach_title(info != null ? info.loadLabel(activity.getPackageManager()) : pkg.applicationInfo.loadLabel(activity.getPackageManager()));
+		/* like AOSP Activity.getRequestedOrientation(): the manifest's screenOrientation until an app overrides it */
+		activity.setRequestedOrientation(info != null ? info.screenOrientation : ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
 		return activity;
 	}
 

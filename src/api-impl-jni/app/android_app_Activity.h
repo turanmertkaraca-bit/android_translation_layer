@@ -41,3 +41,9 @@ void activity_bring_to_front(int index);
 void activity_go_to_start(void);
 /* the global configuration changed: the shown activity is relaunched or told (see Activity.ensureActivityConfiguration()) */
 void activity_ensure_configuration(void);
+/* orientation emulation: an activity requesting the opposite orientation of the monitor gets a letterboxed
+ * logical window (the monitor's dimensions swapped) so that native surfaces keep the orientation's pixel
+ * coordinates, as on Android */
+void activity_window_apply_orientation(JNIEnv *env, jobject activity, GtkWindow *window);
+gboolean activity_window_android_size(GtkWindow *window, int *width, int *height);
+gboolean activity_orientation_logical_display_size(int *width, int *height);

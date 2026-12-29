@@ -42,6 +42,103 @@ static GtkWidget *pages_above;
 static gboolean on_touch_outside(GtkEventControllerLegacy *controller, GdkEvent *event, gpointer user_data);
 static GType atl_pages_get_type(void);
 
+/* Orientation emulation for native surfaces (SurfaceView, GLSurfaceView, SDLActivity...):
+ * an app whose activity requests the opposite orientation of the monitor (e.g. a portrait-locked app on
+ * this landscape tablet) gets a logical window of the monitor's dimensions swapped (800x1280 instead of
+ * 1280x800) and is letterboxed upright into the physical window. The whole activity tree is allocated at
+ * the logical size with a scale+translate transform, which GTK applies to both snapshots and input
+ * coordinates (gtk_widget_compute_point), while the SurfaceView's EGL surface keeps the logical pixel size
+ * the app expects. Android 12L+ shows such apps letterboxed too. */
+#define ATL_TYPE_ORIENTATION (atl_orientation_get_type())
+G_DECLARE_FINAL_TYPE(AtlOrientation, atl_orientation, ATL, ORIENTATION, GtkWidget)
+
+struct _AtlOrientation {
+	GtkWidget parent_instance;
+	GtkWidget *child;
+	int logical_width;
+	int logical_height;
+};
+
+G_DEFINE_FINAL_TYPE(AtlOrientation, atl_orientation, GTK_TYPE_WIDGET)
+
+static GtkWidget *orientation_root;
+static int orientation_logical_display_width;
+static int orientation_logical_display_height;
+
+static void atl_orientation_measure(GtkWidget *widget, GtkOrientation orientation, int for_size, int *minimum, int *natural, int *minimum_baseline, int *natural_baseline)
+{
+	AtlOrientation *self = ATL_ORIENTATION(widget);
+	if (self->logical_width > 0 && self->logical_height > 0) {
+		*minimum = *natural = 0;
+		if (minimum_baseline)
+			*minimum_baseline = -1;
+		if (natural_baseline)
+			*natural_baseline = -1;
+		return;
+	}
+	if (self->child) {
+		gtk_widget_measure(self->child, orientation, for_size, minimum, natural, minimum_baseline, natural_baseline);
+		return;
+	}
+	*minimum = *natural = 0;
+}
+
+static void atl_orientation_size_allocate(GtkWidget *widget, int width, int height, int baseline)
+{
+	AtlOrientation *self = ATL_ORIENTATION(widget);
+	if (!self->child)
+		return;
+	if (self->logical_width > 0 && self->logical_height > 0 && width > 0 && height > 0) {
+		double scale = MIN((double)width / self->logical_width, (double)height / self->logical_height);
+		double offset_x = (width - self->logical_width * scale) / 2.0;
+		double offset_y = (height - self->logical_height * scale) / 2.0;
+		GskTransform *transform = gsk_transform_translate(NULL, &GRAPHENE_POINT_INIT(offset_x, offset_y));
+		transform = gsk_transform_scale(transform, scale, scale);
+		gtk_widget_allocate(self->child, self->logical_width, self->logical_height, -1, transform);
+	} else {
+		gtk_widget_allocate(self->child, width, height, -1, NULL);
+	}
+}
+
+static void atl_orientation_snapshot(GtkWidget *widget, GtkSnapshot *snapshot)
+{
+	AtlOrientation *self = ATL_ORIENTATION(widget);
+	if (self->logical_width > 0 && self->logical_height > 0) {
+		graphene_rect_t bounds = GRAPHENE_RECT_INIT(0, 0, gtk_widget_get_width(widget), gtk_widget_get_height(widget));
+		gtk_snapshot_append_color(snapshot, &(GdkRGBA){0, 0, 0, 1}, &bounds);
+	}
+	if (self->child && gtk_widget_get_width(self->child) > 0 && gtk_widget_get_height(self->child) > 0)
+		gtk_widget_snapshot_child(widget, self->child, snapshot);
+}
+
+static void atl_orientation_dispose(GObject *object)
+{
+	AtlOrientation *self = ATL_ORIENTATION(object);
+	if (self->child) {
+		gtk_widget_unparent(self->child);
+		self->child = NULL;
+	}
+	if (orientation_root == GTK_WIDGET(object))
+		orientation_root = NULL;
+	G_OBJECT_CLASS(atl_orientation_parent_class)->dispose(object);
+}
+
+static void atl_orientation_class_init(AtlOrientationClass *class)
+{
+	GtkWidgetClass *widget_class = GTK_WIDGET_CLASS(class);
+	G_OBJECT_CLASS(class)->dispose = atl_orientation_dispose;
+	widget_class->measure = atl_orientation_measure;
+	widget_class->size_allocate = atl_orientation_size_allocate;
+	widget_class->snapshot = atl_orientation_snapshot;
+}
+
+static void atl_orientation_init(AtlOrientation *self)
+{
+	gtk_widget_set_hexpand(GTK_WIDGET(self), TRUE);
+	gtk_widget_set_vexpand(GTK_WIDGET(self), TRUE);
+	gtk_widget_set_overflow(GTK_WIDGET(self), GTK_OVERFLOW_HIDDEN);
+}
+
 GtkWidget *activity_pages_new(void)
 {
 	GtkWidget *overlay = gtk_overlay_new();
@@ -56,7 +153,104 @@ GtkWidget *activity_pages_new(void)
 	GtkEventController *controller = gtk_event_controller_legacy_new();
 	g_signal_connect(controller, "event", G_CALLBACK(on_touch_outside), NULL);
 	gtk_widget_add_controller(pages, controller);
-	return overlay;
+	AtlOrientation *root = g_object_new(atl_orientation_get_type(), NULL);
+	gtk_widget_set_parent(overlay, GTK_WIDGET(root));
+	root->child = overlay;
+	orientation_root = GTK_WIDGET(root);
+	return GTK_WIDGET(root);
+}
+
+gboolean activity_window_android_size(GtkWindow *window, int *width, int *height)
+{
+	if (!window)
+		return FALSE;
+	gpointer w = g_object_get_data(G_OBJECT(window), "atl-android-logical-width");
+	gpointer h = g_object_get_data(G_OBJECT(window), "atl-android-logical-height");
+	if (!w || !h)
+		return FALSE;
+	*width = GPOINTER_TO_INT(w);
+	*height = GPOINTER_TO_INT(h);
+	return TRUE;
+}
+
+gboolean activity_orientation_logical_display_size(int *width, int *height)
+{
+	if (orientation_logical_display_width <= 0 || orientation_logical_display_height <= 0)
+		return FALSE;
+	*width = orientation_logical_display_width;
+	*height = orientation_logical_display_height;
+	return TRUE;
+}
+
+static void atl_orientation_set_size(AtlOrientation *self, int width, int height)
+{
+	self->logical_width = width;
+	self->logical_height = height;
+	gtk_widget_queue_allocate(GTK_WIDGET(self));
+}
+
+static gboolean orientation_is_portrait(jint orientation)
+{
+	return orientation == 1 /*SCREEN_ORIENTATION_PORTRAIT*/ || orientation == 7 /*SENSOR_PORTRAIT*/ ||
+	       orientation == 9 /*REVERSE_PORTRAIT*/ || orientation == 12 /*USER_PORTRAIT*/;
+}
+
+static gboolean orientation_is_landscape(jint orientation)
+{
+	return orientation == 0 /*SCREEN_ORIENTATION_LANDSCAPE*/ || orientation == 6 /*SENSOR_LANDSCAPE*/ ||
+	       orientation == 8 /*REVERSE_LANDSCAPE*/ || orientation == 11 /*USER_LANDSCAPE*/;
+}
+
+void activity_window_apply_orientation(JNIEnv *env, jobject activity, GtkWindow *window)
+{
+	if (!window || !activity || !orientation_root || !GTK_IS_WINDOW(window))
+		return;
+	jclass cls = (*env)->GetObjectClass(env, activity);
+	jmethodID mid_orientation = (*env)->GetMethodID(env, cls, "getRequestedOrientation", "()I");
+	jint requested = mid_orientation ? (*env)->CallIntMethod(env, activity, mid_orientation) : -1;
+	jmethodID mid_native_surface = (*env)->GetMethodID(env, cls, "atl_has_native_surface", "()Z");
+	jboolean native_surface = mid_native_surface ? (*env)->CallBooleanMethod(env, activity, mid_native_surface) : JNI_FALSE;
+	(*env)->DeleteLocalRef(env, cls);
+	if ((*env)->ExceptionCheck(env)) {
+		(*env)->ExceptionDescribe(env);
+		(*env)->ExceptionClear(env);
+	}
+	if (!native_surface)
+		return;
+
+	GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(window));
+	GdkDisplay *display = surface ? gdk_surface_get_display(surface) : gdk_display_get_default();
+	GdkMonitor *monitor = surface ? gdk_display_get_monitor_at_surface(display, surface) : NULL;
+	if (monitor)
+		g_object_ref(monitor);
+	else
+		monitor = g_list_model_get_item(gdk_display_get_monitors(display), 0);
+	if (!monitor)
+		return;
+	GdkRectangle geometry;
+	gdk_monitor_get_geometry(monitor, &geometry);
+	g_object_unref(monitor);
+	gboolean monitor_landscape = geometry.width >= geometry.height;
+	gboolean rotate = (orientation_is_portrait(requested) && !monitor_landscape) ||
+	                 (orientation_is_landscape(requested) && monitor_landscape);
+	AtlOrientation *root = ATL_ORIENTATION(orientation_root);
+	if (rotate) {
+		int logical_width = geometry.height;
+		int logical_height = geometry.width;
+		g_object_set_data(G_OBJECT(window), "atl-android-logical-width", GINT_TO_POINTER(logical_width));
+		g_object_set_data(G_OBJECT(window), "atl-android-logical-height", GINT_TO_POINTER(logical_height));
+		orientation_logical_display_width = logical_width;
+		orientation_logical_display_height = logical_height;
+		atl_orientation_set_size(root, logical_width, logical_height);
+		update_display_config_for_window(window);
+	} else if (orientation_logical_display_width > 0) {
+		g_object_set_data(G_OBJECT(window), "atl-android-logical-width", NULL);
+		g_object_set_data(G_OBJECT(window), "atl-android-logical-height", NULL);
+		orientation_logical_display_width = 0;
+		orientation_logical_display_height = 0;
+		atl_orientation_set_size(root, 0, 0);
+		update_display_config_for_window(window);
+	}
 }
 
 GtkWidget *activity_pages_stack(void)
@@ -1978,6 +2172,9 @@ void activity_start(JNIEnv *env, jobject activity_object)
 		transition_from = NULL;
 		return;
 	}
+
+	/* the activity's content view exists now: apply its requested orientation to the window before it is shown */
+	activity_window_apply_orientation(env, activity_object, window);
 
 	activity_backlog = g_list_prepend(activity_backlog, _REF(activity_object));
 	/* the decor view is added to AtlPages when the activity is shown (pages_show()) */

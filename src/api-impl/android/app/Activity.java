@@ -315,6 +315,11 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
 		return requested_orientation;
 	}
 
+	/* used by the native window: whether the activity's content has a native surface (SurfaceView/GLSurfaceView) */
+	public boolean atl_has_native_surface() {
+		return window != null && window.hasNativeSurface();
+	}
+
 	public void setRequestedOrientation(int orientation) {
 		requested_orientation = orientation;
 	}
