@@ -19,6 +19,9 @@ struct _WrapperWidget {
 	int real_height;
 	gboolean laid_out; /* real_width/real_height come from View.layout(), 0 included */
 	gboolean needs_allocation;
+	/* GTK has called size_allocate() for this wrapper at least once (it may be 0x0 when Android draws it;
+	 * before that gtk_widget_snapshot_child() warns about a missing allocation) */
+	gboolean gtk_allocated;
 	/* the Android view is GONE: hide synchronously in snapshot even while the GTK visibility update waits for
 	 * the idle (a GONE child is not laid out and would otherwise be snapshotted without an allocation) */
 	gboolean gone;

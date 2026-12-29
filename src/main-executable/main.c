@@ -1309,40 +1309,6 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
 	g_signal_connect(drop_target, "drop", G_CALLBACK(on_drop), NULL);
 	gtk_widget_add_controller(window, GTK_EVENT_CONTROLLER(drop_target));
 
-	/* the icons go on before realize, so the realize handler below is connected in time */
-	if (!d->apk_instrumentation_class && app_icon_path) {
-		char *app_icon_path_full = malloc(strlen(app_data_dir) + 1 + strlen(app_icon_path) + 1); // +1 for /, +1 for NULL
-		sprintf(app_icon_path_full, "%s/%s", app_data_dir, app_icon_path);
-
-		extract_from_apk(app_icon_path, app_icon_path);
-
-		GError *error = NULL;
-		GdkTexture *icon_texture = gdk_texture_new_from_filename(app_icon_path_full, &error);
-		if (error) {
-			fprintf(stderr, "gdk_texture_new_from_filename: %s\n", error->message);
-			g_clear_error(&error);
-		}
-		/* an icon that cannot be loaded leaves the window without one (a list with NULL in it is no icon list) */
-		if (icon_texture) {
-			GList *icon_list = g_list_append(NULL, icon_texture);
-			icon_override(window, icon_list);
-			if (atl_titlebar && !getenv("ATL_APP_ICON"))
-				set_window_icon_name(GTK_WINDOW(window), icon_texture, package_name);
-			/* if Gtk sets the icon list to NULL, override it again */
-			g_signal_connect_after(window, "realize", G_CALLBACK(icon_override), icon_list);
-		}
-	}
-	/* ATL_APP_ICON: a picture of the app's icon from the launcher, for an APK whose icon ATL cannot load itself
-	 * (e.g. an adaptive icon) */
-	const char *app_icon_file = getenv("ATL_APP_ICON");
-	if (atl_titlebar && !d->apk_instrumentation_class && app_icon_file && *app_icon_file) {
-		GdkTexture *texture = gdk_texture_new_from_filename(app_icon_file, NULL);
-		if (texture) {
-			set_window_icon_name(GTK_WINDOW(window), texture, package_name);
-			g_object_unref(texture);
-		}
-	}
-
 	/* Realize the window (surface, monitor/config, app id) without mapping it yet: the activity's onCreate()
 	 * and onResume() run first (as AOSP shows the window after onResume()), and a fullscreen request made there
 	 * is forwarded before the first map. Phoc/Phosh only grants xdg_toplevel fullscreen requests that arrive
@@ -1361,6 +1327,37 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
 
 	if (!atl_process_name) // in another process, once its window shows (Activity.nativeShowWindowFor())
 		update_config_for_window(GTK_WINDOW(window));
+
+	if (!atl_process_name && !d->apk_instrumentation_class && app_icon_path) {
+		char *app_icon_path_full = malloc(strlen(app_data_dir) + 1 + strlen(app_icon_path) + 1); // +1 for /, +1 for NULL
+		sprintf(app_icon_path_full, "%s/%s", app_data_dir, app_icon_path);
+
+		extract_from_apk(app_icon_path, app_icon_path);
+
+		GError *error = NULL;
+		GdkTexture *icon_texture = gdk_texture_new_from_filename(app_icon_path_full, &error);
+		if (error) {
+			fprintf(stderr, "gdk_texture_new_from_filename: %s\n", error->message);
+			g_clear_error(&error);
+		}
+		/* an icon that cannot be loaded leaves the window without one (a list with NULL in it is no icon list) */
+		if (icon_texture) {
+			GList *icon_list = g_list_append(NULL, icon_texture);
+			icon_override(window, icon_list);
+			if (atl_titlebar && !getenv("ATL_APP_ICON"))
+				set_window_icon_name(GTK_WINDOW(window), icon_texture, package_name);
+		}
+	}
+	/* ATL_APP_ICON: a picture of the app's icon from the launcher, for an APK whose icon ATL cannot load itself
+	 * (e.g. an adaptive icon) */
+	const char *app_icon_file = getenv("ATL_APP_ICON");
+	if (atl_titlebar && !atl_process_name && !d->apk_instrumentation_class && app_icon_file && *app_icon_file) {
+		GdkTexture *texture = gdk_texture_new_from_filename(app_icon_file, NULL);
+		if (texture) {
+			set_window_icon_name(GTK_WINDOW(window), texture, package_name);
+			g_object_unref(texture);
+		}
+	}
 
 	if (!d->apk_instrumentation_class && !atl_process_name) {
 		activity_start(env, activity_object);

@@ -351,10 +351,17 @@ static void set_label_content(GtkLabel *label, const char *str, gboolean markup)
 }
 
 /* Whether GTK has allocated the widget (a visible child added during a layout/transition may be snapshotted
- * before its first allocation; gtk_widget_snapshot_child() warns and drops it then, so skip it ourselves) */
+ * before its first allocation; gtk_widget_snapshot_child() warns and drops it then, so skip it ourselves).
+ * A WrapperWidget of an Android view is allocated 0x0 unless the view needs a GTK allocation (its real size
+ * lives in rich/Android layout and its child gets that allocation), so for it the allocation flag is what
+ * matters: a size check would skip almost every Android view and render the app blank. */
 gboolean atl_widget_has_size(GtkWidget *widget)
 {
-	return widget && gtk_widget_get_width(widget) > 0 && gtk_widget_get_height(widget) > 0;
+	if (!widget)
+		return FALSE;
+	if (WRAPPER_IS_WIDGET(widget))
+		return WRAPPER_WIDGET(widget)->gtk_allocated;
+	return gtk_widget_get_width(widget) > 0 && gtk_widget_get_height(widget) > 0;
 }
 
 /* Some functions call gtk_widget_queue_allocate or similar internally.

@@ -208,6 +208,7 @@ void wrapper_widget_measure(GtkWidget *widget, GtkOrientation orientation, int f
 void wrapper_widget_allocate(GtkWidget *widget, int width, int height, int baseline)
 {
 	WrapperWidget *wrapper = WRAPPER_WIDGET(widget);
+	wrapper->gtk_allocated = TRUE;
 	atl_layout_phase_depth++;
 	if (!width && !height) {
 		width = wrapper->real_width;
