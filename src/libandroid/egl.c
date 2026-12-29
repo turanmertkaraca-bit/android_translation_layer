@@ -1176,16 +1176,23 @@ EGLBoolean bionic_eglSwapBuffers(EGLDisplay display, EGLSurface surface)
 	if (debug_egl() && atl_surface->back_buffer && n <= 4) {
 		int w = atl_surface->width, h = atl_surface->height;
 		unsigned char *pixels = g_malloc((size_t)w * h * 4);
-		GLint fbo = 0;
+		GLint fbo = 0, viewport[4] = {0}, program = 0, alpha = 0, depth = 0, stencil = 0;
 		glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fbo);
+		glGetIntegerv(GL_VIEWPORT, viewport);
+		glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+		eglGetConfigAttrib(display, atl_surface->config, EGL_ALPHA_SIZE, &alpha);
+		eglGetConfigAttrib(display, atl_surface->config, EGL_DEPTH_SIZE, &depth);
+		eglGetConfigAttrib(display, atl_surface->config, EGL_STENCIL_SIZE, &stencil);
 		glBindFramebuffer(GL_FRAMEBUFFER, atl_surface->back_buffer->gl_framebuffer);
+		GLenum fbstatus = glCheckFramebufferStatus(GL_FRAMEBUFFER);
 		glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-		size_t nonzero = 0;
+		size_t colored = 0;
 		for (size_t i = 0; i < (size_t)w * h; i++)
-			nonzero += (pixels[i * 4] | pixels[i * 4 + 1] | pixels[i * 4 + 2] | pixels[i * 4 + 3]) != 0;
+			colored += (pixels[i * 4] | pixels[i * 4 + 1] | pixels[i * 4 + 2]) != 0;
 		const unsigned char *c = pixels + ((size_t)(h / 2) * w + w / 2) * 4;
-		EGL_DEBUG("swap framebuffer fbo=%d %dx%d nonzero=%zu center=%u,%u,%u,%u glerr=0x%x version=%s renderer=%s\n",
-		          fbo, w, h, nonzero, c[0], c[1], c[2], c[3], glGetError(),
+		EGL_DEBUG("swap framebuffer fbo=%d status=0x%x viewport=%d,%d,%dx%d program=%d cfg(a=%d d=%d s=%d) %dx%d colored=%zu center=%u,%u,%u,%u glerr=0x%x version=%s renderer=%s\n",
+		          fbo, fbstatus, viewport[0], viewport[1], viewport[2], viewport[3], program, alpha, depth, stencil,
+		          w, h, colored, c[0], c[1], c[2], c[3], glGetError(),
 		          glGetString(GL_VERSION), glGetString(GL_RENDERER));
 		g_free(pixels);
 	}
@@ -1254,4 +1261,36 @@ void bionic_glBindFramebuffer(GLenum target, GLuint framebuffer)
 		return glBindFramebuffer(target, framebuffer);
 	ATLSurface *atl_surface = table_lookup(&draw_surface_hashtable, eglGetCurrentContext());
 	return glBindFramebuffer(target, atl_surface && atl_surface->back_buffer ? atl_surface->back_buffer->gl_framebuffer : 0);
+}
+
+/* env-gated shader diagnostics (ATL_DEBUG_EGL): bionic_translation resolves these before the host libGLESv2 */
+void bionic_glCompileShader(GLuint shader)
+{
+	glCompileShader(shader);
+}
+
+void bionic_glGetShaderiv(GLuint shader, GLenum pname, GLint *params)
+{
+	glGetShaderiv(shader, pname, params);
+	if (debug_egl() && pname == GL_COMPILE_STATUS) {
+		EGL_DEBUG("glGetShaderiv(%u, COMPILE_STATUS) -> %d\n", shader, params ? *params : -1);
+		if (params && !*params) {
+			char log[1024] = {0};
+			glGetShaderInfoLog(shader, sizeof(log) - 1, NULL, log);
+			EGL_DEBUG("shader compile failed: %s\n", log);
+		}
+	}
+}
+
+void bionic_glGetProgramiv(GLuint program, GLenum pname, GLint *params)
+{
+	glGetProgramiv(program, pname, params);
+	if (debug_egl() && pname == GL_LINK_STATUS) {
+		EGL_DEBUG("glGetProgramiv(%u, LINK_STATUS) -> %d\n", program, params ? *params : -1);
+		if (params && !*params) {
+			char log[1024] = {0};
+			glGetProgramInfoLog(program, sizeof(log) - 1, NULL, log);
+			EGL_DEBUG("program link failed: %s\n", log);
+		}
+	}
 }
