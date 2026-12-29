@@ -290,7 +290,7 @@ JNIEnv *create_vm(char *api_impl_jar, char *apk_classpath, char *framework_res_a
 	gboolean check_jni = getenv("ATL_CHECK_JNI") != NULL;
 	JavaVMInitArgs args = {
 		.version = JNI_VERSION_1_6,
-		.nOptions = 6 + (check_jni ? 1 : 0),
+		.nOptions = 8 + (check_jni ? 1 : 0),
 	};
 	JavaVMOption *options;
 
@@ -340,6 +340,13 @@ JNIEnv *create_vm(char *api_impl_jar, char *apk_classpath, char *framework_res_a
 	// apps with android:largeHeap lift the growth limit (Context) and get up to 512 MB
 	options[option_counter++].optionString = "-Xmx512m";
 	options[option_counter++].optionString = "-XX:HeapGrowthLimit=256m";
+	/* ART's default heap min/max free (512 KB / 8 MB) makes a large app do ~15-20 background GCs during
+	 * startup (WhatsApp: ~3-4 s of GC CPU and 30 ms pauses, with the heap stuck around 20-30 MB). Allowing
+	 * 8 MB min / 32 MB max free lets the heap grow a little before collecting: measured on the tablet
+	 * 4-6 GCs, ~1 s GC CPU, <= 20 ms pauses, ~70 MB more RSS while active (VmSwap still 0), and Home
+	 * onResume ~1-1.5 s earlier. */
+	options[option_counter++].optionString = "-XX:HeapMinFree=8m";
+	options[option_counter++].optionString = "-XX:HeapMaxFree=32m";
 	if (jdwp_port) {
 		strncat(jdwp_option_string, jdwp_port, 5); // 5 chars is enough for a port number, and won't overflow our array
 		options[option_counter++].optionString = "-XjdwpProvider:internal";
