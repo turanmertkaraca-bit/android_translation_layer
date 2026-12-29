@@ -1151,6 +1151,18 @@ static gboolean check_window_stalled(gpointer user_data)
 static void on_frame_clock_after_paint(GdkFrameClock *clock, GdkSurface *surface)
 {
 	window_last_paint = g_get_monotonic_time();
+	/* The first frame actually painted (not the GTK map signal, which fires before the compositor surface is
+	 * committed and can be seconds before the app content appears): tells whoever started ATL (ATL_READY_FILE:
+	 * the APK Starter's «Starting…» row and the desktop-launch splash) that the window is on screen now. Once
+	 * only: the window can be hidden and shown again. */
+	static gboolean ready_file_written = FALSE;
+	if (!ready_file_written) {
+		const char *ready_file = getenv("ATL_READY_FILE");
+		if (ready_file && *ready_file) {
+			g_file_set_contents(ready_file, "", 0, NULL);
+			ready_file_written = TRUE;
+		}
+	}
 	if (window_stalled) {
 		window_stalled = FALSE;
 		update_window_hidden(GDK_TOPLEVEL(surface));
