@@ -14,6 +14,7 @@
 
 #include <drm/drm_fourcc.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -32,6 +33,15 @@ int AHardwareBuffer_allocate(const AHardwareBuffer_Desc *desc, struct AHardwareB
 
 /* The tables below are used by every app thread with a GL context (EGL: any thread), so they go under one lock. */
 static GMutex tables_lock;
+
+static gboolean debug_egl(void)
+{
+	static int enabled = -1;
+	if (enabled < 0)
+		enabled = getenv("ATL_DEBUG_EGL") != NULL;
+	return enabled;
+}
+#define EGL_DEBUG(...) do { if (debug_egl()) fprintf(stderr, "ATL EGL: " __VA_ARGS__); } while (0)
 
 static gpointer table_lookup(GHashTable **table, gconstpointer key)
 {
@@ -204,13 +214,14 @@ EGLDisplay bionic_eglGetDisplay(EGLNativeDisplayType native_display)
 	 * than the "default" display (especially on Wayland)
 	 */
 	/* any thread: GTK's display as taken on the main thread (atl_display_info) */
+	EGLDisplay display = NULL;
 	if (atl_display_info.is_wayland) {
-		return eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR, atl_display_info.wl_display, NULL);
+		display = eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR, atl_display_info.wl_display, NULL);
 	} else if (atl_display_info.is_x11) {
-		return eglGetPlatformDisplay(EGL_PLATFORM_X11_KHR, atl_display_info.x11_display, NULL);
-	} else {
-		return NULL;
+		display = eglGetPlatformDisplay(EGL_PLATFORM_X11_KHR, atl_display_info.x11_display, NULL);
 	}
+	EGL_DEBUG("eglGetDisplay(%p) -> %p\n", (void *)native_display, (void *)display);
+	return display;
 }
 
 /* The display apps get is GTK's own (see above). On Android, eglTerminate() of a display only ends it when
@@ -229,7 +240,10 @@ EGLBoolean bionic_eglTerminate(EGLDisplay display)
  * SDL_EGL_LoadLibrary fails on the first one missing and SDL_GL_CreateContext returns NULL). */
 EGLBoolean bionic_eglInitialize(EGLDisplay display, EGLint *major, EGLint *minor)
 {
-	return eglInitialize(display, major, minor);
+	EGLBoolean ret = eglInitialize(display, major, minor);
+	EGL_DEBUG("eglInitialize(%p) -> %d (%d.%d, error 0x%x)\n", (void *)display, ret,
+	          major ? *major : -1, minor ? *minor : -1, eglGetError());
+	return ret;
 }
 
 EGLBoolean bionic_eglBindAPI(EGLenum api)
@@ -241,6 +255,7 @@ EGLContext bionic_eglCreateContext(EGLDisplay display, EGLConfig config, EGLCont
 {
 	EGLContext context = eglCreateContext(display, config, share_context, attrib_list);
 	if (!context) {
+		EGL_DEBUG("eglCreateContext(%p, %p, %p) failed (error 0x%x)\n", (void *)display, (void *)config, (void *)share_context, eglGetError());
 		/* same GLES1 -> desktop GL compatibility fallback as the Java EGLImpl (Mesa dropped GLES1) */
 		EGLint client_version = 1;
 		if (attrib_list) {
@@ -258,6 +273,8 @@ EGLContext bionic_eglCreateContext(EGLDisplay display, EGLConfig config, EGLCont
 			eglBindAPI(prev_api);
 		}
 	}
+	EGL_DEBUG("eglCreateContext(%p, %p, %p) -> %p%s (error 0x%x)\n", (void *)display, (void *)config, (void *)share_context,
+	          (void *)context, context ? "" : " FAIL", eglGetError());
 	return context;
 }
 
@@ -295,9 +312,13 @@ EGLint bionic_eglGetError(void)
  * the host's default (EGL_PLATFORM_ANDROID_KHR/0 from an Android app means "the default display" here) */
 EGLDisplay bionic_eglGetPlatformDisplay(EGLenum platform, void *native_display, const EGLAttrib *attrib_list)
 {
+	EGLDisplay display;
 	if (platform == 0 || platform == EGL_PLATFORM_ANDROID_KHR)
-		return bionic_eglGetDisplay((EGLNativeDisplayType)native_display);
-	return eglGetPlatformDisplay(platform, native_display, attrib_list);
+		display = bionic_eglGetDisplay((EGLNativeDisplayType)native_display);
+	else
+		display = eglGetPlatformDisplay(platform, native_display, attrib_list);
+	EGL_DEBUG("eglGetPlatformDisplay(0x%x, %p) -> %p\n", platform, native_display, (void *)display);
+	return display;
 }
 
 EGLDisplay bionic_eglGetPlatformDisplayEXT(EGLenum platform, void *native_display, const EGLint *attrib_list)
@@ -356,6 +377,8 @@ EGLBoolean bionic_eglChooseConfig(EGLDisplay display, EGLint *attrib_list, EGLCo
 	free(new_attrib_list);
 	if (ret && none_match)
 		*num_config = 0;
+	EGL_DEBUG("eglChooseConfig(%p) -> ret=%d num=%d mistake=%d error=0x%x\n", (void *)display, ret,
+	          num_config ? *num_config : -1, none_match, eglGetError());
 	return ret;
 }
 
@@ -595,8 +618,13 @@ EGLBoolean bionic_eglDestroyImageKHR(EGLDisplay dpy, EGLImage image)
 EGLSurface bionic_eglCreateWindowSurface(EGLDisplay display, EGLConfig config, struct ANativeWindow *native_window, EGLint const *attrib_list)
 {
 	// better than crashing (TODO: check if apps try to use the NULL value anyway)
-	if (!native_window)
+	if (!native_window) {
+		EGL_DEBUG("eglCreateWindowSurface(%p, %p, NULL) -> NULL\n", (void *)display, (void *)config);
 		return NULL;
+	}
+	EGL_DEBUG("eglCreateWindowSurface(%p, %p, %p widget=%p direct=%d %dx%d)\n", (void *)display, (void *)config,
+	          (void *)native_window, (void *)native_window->surface_view_widget, native_window->direct_egl,
+	          native_window->width, native_window->height);
 
 	ANativeWindow_acquire(native_window);
 
@@ -652,10 +680,13 @@ EGLSurface bionic_eglCreateWindowSurface(EGLDisplay display, EGLConfig config, s
 		surface = atl_surface;
 	}
 
-	if (surface)
+	if (surface) {
 		table_insert(&egl_surface_hashtable, surface, native_window);
-	else
+		EGL_DEBUG("eglCreateWindowSurface -> %p\n", (void *)surface);
+	} else {
+		EGL_DEBUG("eglCreateWindowSurface -> NULL (error 0x%x)\n", eglGetError());
 		ANativeWindow_release(native_window);
+	}
 
 	return surface;
 }
@@ -998,6 +1029,8 @@ static EGLBoolean consumer_swap_buffers(ATLSurface *atl_surface)
 EGLBoolean bionic_eglMakeCurrent(EGLDisplay display, EGLSurface draw, EGLSurface read, EGLContext context)
 {
 	struct ANativeWindow *native_window = surface_native_window(draw);
+	EGL_DEBUG("eglMakeCurrent(%p, draw=%p, read=%p, ctx=%p) window=%p\n", (void *)display, (void *)draw, (void *)read,
+	          (void *)context, (void *)native_window);
 	EGLContext previous = eglGetCurrentContext();
 	if (previous && previous != context) {
 		table_remove(&draw_surface_hashtable, previous);
@@ -1054,6 +1087,8 @@ EGLBoolean bionic_eglMakeCurrent(EGLDisplay display, EGLSurface draw, EGLSurface
 		atl_surface->back_buffer = g_async_queue_timeout_pop(atl_surface->unused_buffers, 100000); // 100ms
 	fit_back_buffer(atl_surface, native_window);
 	glBindFramebuffer(GL_FRAMEBUFFER, atl_surface->back_buffer ? atl_surface->back_buffer->gl_framebuffer : 0);
+	EGL_DEBUG("eglMakeCurrent -> %d current=%p draw=%p back_buffer=%p (error 0x%x)\n", ret, (void *)eglGetCurrentContext(),
+	          (void *)eglGetCurrentSurface(EGL_DRAW), (void *)atl_surface->back_buffer, eglGetError());
 	return ret;
 }
 
@@ -1113,10 +1148,16 @@ EGLBoolean bionic_eglSwapBuffers(EGLDisplay display, EGLSurface surface)
 	if (table_lookup(&wayland_pbuffers, surface))
 		return EGL_TRUE;
 	struct ANativeWindow *native_window = surface_native_window(surface);
+	static int swap_count;
+	int n = __atomic_add_fetch(&swap_count, 1, __ATOMIC_RELAXED);
 	if (!native_window || native_window->direct_egl) {
+		EGL_DEBUG("eglSwapBuffers(%p, %p) host (window=%p) #%d\n", (void *)display, (void *)surface, (void *)native_window, n);
 		return eglSwapBuffers(display, surface);
 	}
 	ATLSurface *atl_surface = surface;
+	EGL_DEBUG("eglSwapBuffers(%p, %p) widget=%p back=%p unused=%p #%d (error 0x%x)\n", (void *)display, (void *)surface,
+	          (void *)native_window->surface_view_widget, (void *)atl_surface->back_buffer, (void *)atl_surface->unused_buffers,
+	          n, eglGetError());
 
 	if (atl_surface->remote)
 		return remote_swap_buffers(atl_surface);
