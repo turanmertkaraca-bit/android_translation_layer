@@ -285,11 +285,6 @@ public class Window {
 				return startDecorActionMode(this, callback, type);
 			}
 		};
-		/* AOSP's WindowManagerGlobal.addView() sets the window's LayoutParams on the root view; ATL's
-		 * Activity and Dialog windows are pages of the GTK window rather than added with
-		 * WindowManager.addView(), so the decor view gets them here. It is the same object as
-		 * getAttributes(), as on AOSP, so changes to either are seen by both. */
-		decorView.layout_params = params;
 		// DecorView grabs all touch events and propagates them in Java
 		decorView.native_registerTouchEventPropagation(decorView.gtkWidget());
 		decorView.setId(android.R.id.content);
@@ -1401,12 +1396,9 @@ public class Window {
 	public void setAttributes(WindowManager.LayoutParams params) {
 		if (params.screenBrightness != -1)
 			set_screen_brightness(params.screenBrightness);
-		/* AOSP Window.setAttributes() copies into its one LayoutParams instance, so references handed
-		 * out by getAttributes() (and the decor view's LayoutParams) stay current */
-		if (params != this.params)
-			this.params.copyFrom(params);
-		set_layout(native_window, this.params.width, this.params.height);
-		dispatchWindowAttributesChanged(this.params);
+		this.params = params;
+		set_layout(native_window, params.width, params.height);
+		dispatchWindowAttributesChanged(params);
 	}
 
 	public void takeSurface(SurfaceHolder.Callback2 callback) {}
