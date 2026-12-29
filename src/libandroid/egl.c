@@ -253,6 +253,14 @@ EGLBoolean bionic_eglBindAPI(EGLenum api)
 
 EGLContext bionic_eglCreateContext(EGLDisplay display, EGLConfig config, EGLContext share_context, const EGLint *attrib_list)
 {
+	if (debug_egl() && attrib_list) {
+		char attrs[256];
+		int pos = 0;
+		for (const EGLint *a = attrib_list; a[0] != EGL_NONE && pos < (int)sizeof(attrs) - 24; a += 2)
+			pos += snprintf(attrs + pos, sizeof(attrs) - pos, " 0x%x=0x%x", a[0], a[1]);
+		attrs[pos] = '\0';
+		EGL_DEBUG("eglCreateContext attrs:%s\n", attrs);
+	}
 	EGLContext context = eglCreateContext(display, config, share_context, attrib_list);
 	if (!context) {
 		EGL_DEBUG("eglCreateContext(%p, %p, %p) failed (error 0x%x)\n", (void *)display, (void *)config, (void *)share_context, eglGetError());
@@ -1165,6 +1173,22 @@ EGLBoolean bionic_eglSwapBuffers(EGLDisplay display, EGLSurface surface)
 		return consumer_swap_buffers(atl_surface);
 
 	glFlush();
+	if (debug_egl() && atl_surface->back_buffer && n <= 4) {
+		int w = atl_surface->width, h = atl_surface->height;
+		unsigned char *pixels = g_malloc((size_t)w * h * 4);
+		GLint fbo = 0;
+		glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fbo);
+		glBindFramebuffer(GL_FRAMEBUFFER, atl_surface->back_buffer->gl_framebuffer);
+		glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+		size_t nonzero = 0;
+		for (size_t i = 0; i < (size_t)w * h; i++)
+			nonzero += (pixels[i * 4] | pixels[i * 4 + 1] | pixels[i * 4 + 2] | pixels[i * 4 + 3]) != 0;
+		const unsigned char *c = pixels + ((size_t)(h / 2) * w + w / 2) * 4;
+		EGL_DEBUG("swap framebuffer fbo=%d %dx%d nonzero=%zu center=%u,%u,%u,%u glerr=0x%x version=%s renderer=%s\n",
+		          fbo, w, h, nonzero, c[0], c[1], c[2], c[3], glGetError(),
+		          glGetString(GL_VERSION), glGetString(GL_RENDERER));
+		g_free(pixels);
+	}
 	if (atl_surface->back_buffer) {
 		g_async_queue_timeout_pop(atl_surface->vsync, 50000); // 50ms
 		atl_surface->front_buffer = atl_surface->back_buffer;
