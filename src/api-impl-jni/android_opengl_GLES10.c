@@ -104,9 +104,16 @@ JNIEXPORT void JNICALL Java_android_opengl_GLES10_glColorPointerBounds__IIILjava
 	jarray pointer_array = NULL;
 	jbyte *pointer_elems = NULL;
 	void *pointer = NULL;
-	pointer = get_nio_buffer(env, pointer_ref, &pointer_array, &pointer_elems);
+	gboolean converted = type == GL_FIXED;
+	if (converted) {
+		pointer = atl_fixed_pointer_to_float(1, env, pointer_ref, remaining);
+		type = 0x1406 /* GL_FLOAT */;
+	} else {
+		pointer = get_nio_buffer(env, pointer_ref, &pointer_array, &pointer_elems);
+	}
 	glColorPointer((GLint)size, (GLenum)type, (GLsizei)stride, (const void *)pointer);
-	release_nio_buffer(env, pointer_array, pointer_elems);
+	if (!converted)
+		release_nio_buffer(env, pointer_array, pointer_elems);
 }
 
 /* void glCompressedTexImage2D ( GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height, GLint border, GLsizei imageSize, const GLvoid *data ) */
@@ -886,9 +893,16 @@ JNIEXPORT void JNICALL Java_android_opengl_GLES10_glNormalPointerBounds__IILjava
 	jarray pointer_array = NULL;
 	jbyte *pointer_elems = NULL;
 	void *pointer = NULL;
-	pointer = get_nio_buffer(env, pointer_ref, &pointer_array, &pointer_elems);
+	gboolean converted = type == GL_FIXED;
+	if (converted) {
+		pointer = atl_fixed_pointer_to_float(2, env, pointer_ref, remaining);
+		type = 0x1406 /* GL_FLOAT */;
+	} else {
+		pointer = get_nio_buffer(env, pointer_ref, &pointer_array, &pointer_elems);
+	}
 	glNormalPointer((GLenum)type, (GLsizei)stride, (const void *)pointer);
-	release_nio_buffer(env, pointer_array, pointer_elems);
+	if (!converted)
+		release_nio_buffer(env, pointer_array, pointer_elems);
 }
 
 /* void glOrthof ( GLfloat left, GLfloat right, GLfloat bottom, GLfloat top, GLfloat zNear, GLfloat zFar ) */
@@ -1033,9 +1047,16 @@ JNIEXPORT void JNICALL Java_android_opengl_GLES10_glTexCoordPointerBounds__IIILj
 	jarray pointer_array = NULL;
 	jbyte *pointer_elems = NULL;
 	void *pointer = NULL;
-	pointer = get_nio_buffer(env, pointer_ref, &pointer_array, &pointer_elems);
+	gboolean converted = type == GL_FIXED;
+	if (converted) {
+		pointer = atl_fixed_pointer_to_float(3, env, pointer_ref, remaining);
+		type = 0x1406 /* GL_FLOAT */;
+	} else {
+		pointer = get_nio_buffer(env, pointer_ref, &pointer_array, &pointer_elems);
+	}
 	glTexCoordPointer((GLint)size, (GLenum)type, (GLsizei)stride, (const void *)pointer);
-	release_nio_buffer(env, pointer_array, pointer_elems);
+	if (!converted)
+		release_nio_buffer(env, pointer_array, pointer_elems);
 }
 
 /* void glTexEnvf ( GLenum target, GLenum pname, GLfloat param ) */
@@ -1170,9 +1191,16 @@ JNIEXPORT void JNICALL Java_android_opengl_GLES10_glVertexPointerBounds__IIILjav
 	jarray pointer_array = NULL;
 	jbyte *pointer_elems = NULL;
 	void *pointer = NULL;
-	pointer = get_nio_buffer(env, pointer_ref, &pointer_array, &pointer_elems);
+	gboolean converted = type == GL_FIXED;
+	if (converted) {
+		pointer = atl_fixed_pointer_to_float(0, env, pointer_ref, remaining);
+		type = 0x1406 /* GL_FLOAT */;
+	} else {
+		pointer = get_nio_buffer(env, pointer_ref, &pointer_array, &pointer_elems);
+	}
 	glVertexPointer((GLint)size, (GLenum)type, (GLsizei)stride, (const void *)pointer);
-	release_nio_buffer(env, pointer_array, pointer_elems);
+	if (!converted)
+		release_nio_buffer(env, pointer_array, pointer_elems);
 }
 
 /* void glViewport ( GLint x, GLint y, GLsizei width, GLsizei height ) */

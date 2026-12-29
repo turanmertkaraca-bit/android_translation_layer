@@ -49,6 +49,11 @@ int android_log_printf(android_LogPriority prio, const char *tag, const char *fm
 gboolean atl_log_below_info_wanted(void);
 
 void *get_nio_buffer(JNIEnv *env, jobject buffer, jarray *array_ref, jbyte **array);
+/* GLES1 GL_FIXED (16.16) array -> float array for the desktop GL compatibility context (Mesa dropped GLES1) */
+#ifndef GL_FIXED
+#define GL_FIXED 0x140C
+#endif
+void *atl_fixed_pointer_to_float(int slot, JNIEnv *env, jobject buffer, jint remaining);
 void release_nio_buffer(JNIEnv *env, jarray array_ref, jbyte *array);
 int get_nio_buffer_size(JNIEnv *env, jobject buffer);
 

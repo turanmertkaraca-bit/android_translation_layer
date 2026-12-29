@@ -182,6 +182,34 @@ void release_nio_buffer(JNIEnv *env, jarray array_ref, jbyte *array)
 		(*env)->ReleasePrimitiveArrayCritical(env, array_ref, array, 0);
 }
 
+/* The GLES1 fallback is a desktop GL compatibility context (Mesa dropped GLES1), which does not accept the ES
+ * fixed-point arrays (GL_FIXED, 16.16). Convert them to GL_FLOAT with the same element size/stride. Separate
+ * buffers per client array state keep a converted array alive until that state is set again. */
+void *atl_fixed_pointer_to_float(int slot, JNIEnv *env, jobject buffer, jint remaining)
+{
+	static float *converted[4];
+	static size_t capacity[4];
+	jarray array_ref = NULL;
+	jbyte *array = NULL;
+	void *source = get_nio_buffer(env, buffer, &array_ref, &array);
+	if (!source || remaining <= 0) {
+		if (source)
+			release_nio_buffer(env, array_ref, array);
+		return NULL;
+	}
+	if ((size_t)remaining > capacity[slot]) {
+		converted[slot] = g_renew(float, converted[slot], remaining);
+		capacity[slot] = remaining;
+	}
+	for (jint i = 0; i < remaining; i++) {
+		int32_t fixed;
+		memcpy(&fixed, (const char *)source + (size_t)i * sizeof(int32_t), sizeof(fixed));
+		converted[slot][i] = (float)fixed / 65536.0f;
+	}
+	release_nio_buffer(env, array_ref, array);
+	return converted[slot];
+}
+
 int get_nio_buffer_size(JNIEnv *env, jobject buffer)
 {
 	jclass class = _CLASS(buffer);

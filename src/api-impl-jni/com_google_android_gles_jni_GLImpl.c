@@ -43,9 +43,11 @@ JNIEXPORT void JNICALL Java_com_google_android_gles_1jni_GLImpl_glLoadIdentity(J
 	glLoadIdentity();
 }
 
+void glOrthof(GLfloat l, GLfloat r, GLfloat b, GLfloat t, GLfloat n, GLfloat f);
+
 JNIEXPORT void JNICALL Java_com_google_android_gles_1jni_GLImpl_glOrthof(JNIEnv *env, jobject this, jfloat left, jfloat right, jfloat bottom, jfloat top, jfloat zNear, jfloat zFar)
 {
-	glOrtho((GLdouble)left, (GLdouble)right, (GLdouble)bottom, (GLdouble)top, (GLdouble)zNear, (GLdouble)zFar);
+	glOrthof((GLfloat)left, (GLfloat)right, (GLfloat)bottom, (GLfloat)top, (GLfloat)zNear, (GLfloat)zFar);
 }
 
 JNIEXPORT void JNICALL Java_com_google_android_gles_1jni_GLImpl_glLineWidth(JNIEnv *env, jobject this, jfloat width)
@@ -60,22 +62,36 @@ JNIEXPORT void JNICALL Java_com_google_android_gles_1jni_GLImpl_glEnableClientSt
 
 JNIEXPORT void JNICALL Java_com_google_android_gles_1jni_GLImpl_glVertexPointerBounds(JNIEnv *env, jobject this, jint size, jint type, jint stride, jobject pointer, jint remaining)
 {
-	jarray array_ref;
-	jbyte *array;
-	GLvoid *pixels = get_nio_buffer(env, pointer, &array_ref, &array);
-
+	jarray array_ref = NULL;
+	jbyte *array = NULL;
+	void *pixels;
+	gboolean converted = type == GL_FIXED;
+	if (converted) {
+		pixels = atl_fixed_pointer_to_float(0, env, pointer, remaining);
+		type = 0x1406 /* GL_FLOAT */;
+	} else {
+		pixels = get_nio_buffer(env, pointer, &array_ref, &array);
+	}
 	glVertexPointer(size, (GLenum)type, stride, pixels);
-	release_nio_buffer(env, array_ref, array);
+	if (!converted)
+		release_nio_buffer(env, array_ref, array);
 }
 
 JNIEXPORT void JNICALL Java_com_google_android_gles_1jni_GLImpl_glColorPointerBounds(JNIEnv *env, jobject this, jint size, jint type, jint stride, jobject pointer, jint remaining)
 {
-	jarray array_ref;
-	jbyte *array;
-	GLvoid *pixels = get_nio_buffer(env, pointer, &array_ref, &array);
-
+	jarray array_ref = NULL;
+	jbyte *array = NULL;
+	void *pixels;
+	gboolean converted = type == GL_FIXED;
+	if (converted) {
+		pixels = atl_fixed_pointer_to_float(1, env, pointer, remaining);
+		type = 0x1406 /* GL_FLOAT */;
+	} else {
+		pixels = get_nio_buffer(env, pointer, &array_ref, &array);
+	}
 	glColorPointer((GLint)size, (GLenum)type, (GLsizei)stride, pixels);
-	release_nio_buffer(env, array_ref, array);
+	if (!converted)
+		release_nio_buffer(env, array_ref, array);
 }
 
 JNIEXPORT void JNICALL Java_com_google_android_gles_1jni_GLImpl_glDrawArrays(JNIEnv *env, jclass this, jint mode, jint first, jint count)
