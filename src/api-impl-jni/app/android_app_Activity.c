@@ -103,13 +103,17 @@ static void atl_orientation_size_allocate(GtkWidget *widget, int width, int heig
 		double offset_y = (height - self->logical_height * scale) / 2.0;
 		GskTransform *transform = gsk_transform_translate(NULL, &GRAPHENE_POINT_INIT(offset_x, offset_y));
 		transform = gsk_transform_scale(transform, scale, scale);
-		ORIENT_DEBUG("size_allocate %dx%d logical=%dx%d scale=%.4f offset=%.1f,%.1f child_allocated_before=%dx%d\n",
+		ORIENT_DEBUG("size_allocate %dx%d logical=%dx%d scale=%.4f offset=%.1f,%.1f child_before=%dx%d mapped=%d\n",
 		             width, height, self->logical_width, self->logical_height, scale, offset_x, offset_y,
-		             gtk_widget_get_width(self->child), gtk_widget_get_height(self->child));
+		             gtk_widget_get_width(self->child), gtk_widget_get_height(self->child), gtk_widget_get_mapped(self->child));
 		gtk_widget_allocate(self->child, self->logical_width, self->logical_height, -1, transform);
+		ORIENT_DEBUG("  child after=%dx%d mapped=%d realized=%d\n", gtk_widget_get_width(self->child),
+		             gtk_widget_get_height(self->child), gtk_widget_get_mapped(self->child), gtk_widget_get_realized(self->child));
 	} else {
-		ORIENT_DEBUG("size_allocate %dx%d passive\n", width, height);
 		gtk_widget_allocate(self->child, width, height, -1, NULL);
+		ORIENT_DEBUG("size_allocate %dx%d passive child=%dx%d mapped=%d realized=%d\n", width, height,
+		             gtk_widget_get_width(self->child), gtk_widget_get_height(self->child),
+		             gtk_widget_get_mapped(self->child), gtk_widget_get_realized(self->child));
 	}
 }
 
@@ -244,8 +248,8 @@ void activity_window_apply_orientation(JNIEnv *env, jobject activity, GtkWindow 
 	gdk_monitor_get_geometry(monitor, &geometry);
 	g_object_unref(monitor);
 	gboolean monitor_landscape = geometry.width >= geometry.height;
-	gboolean rotate = (orientation_is_portrait(requested) && !monitor_landscape) ||
-	                 (orientation_is_landscape(requested) && monitor_landscape);
+	gboolean rotate = (orientation_is_portrait(requested) && monitor_landscape) ||
+	                 (orientation_is_landscape(requested) && !monitor_landscape);
 	ORIENT_DEBUG("apply requested=%d native_surface=%d monitor=%dx%d rotate=%d root=%p\n",
 	             requested, native_surface, geometry.width, geometry.height, rotate, (void *)orientation_root);
 	AtlOrientation *root = ATL_ORIENTATION(orientation_root);

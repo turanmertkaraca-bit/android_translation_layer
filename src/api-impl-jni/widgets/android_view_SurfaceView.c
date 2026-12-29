@@ -206,11 +206,22 @@ static jobject surface_view_get_view(JNIEnv *env, GtkWidget *dummy)
  * the size; surfaceChanged() comes again only when the size changes. Creating the surface before
  * the widget has a size would make ANativeWindow_fromSurface() run the main loop until it has one,
  * i.e. run the app's other callbacks from within surfaceCreated(). */
+static gboolean debug_orientation_surface(void)
+{
+	static int enabled = -1;
+	if (enabled < 0)
+		enabled = getenv("ATL_DEBUG_ORIENTATION") != NULL;
+	return enabled;
+}
+
 static gboolean update_surface(GtkWidget *dummy)
 {
 	struct jni_callback_data *d = g_object_get_data(G_OBJECT(dummy), "atl-callback-data");
 	int width = gtk_widget_get_width(dummy);
 	int height = gtk_widget_get_height(dummy);
+	if (debug_orientation_surface())
+		fprintf(stderr, "ATL orientation: update_surface %dx%d realized=%d created=%d\n", width, height,
+		        gtk_widget_get_realized(dummy), d->created);
 	if (!gtk_widget_get_realized(dummy) || width == 0)
 		return G_SOURCE_REMOVE;
 
