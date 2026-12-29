@@ -24,6 +24,7 @@ import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 
@@ -237,6 +238,8 @@ public class PopupWindow {
 
 	private View contentView;
 	private Drawable background;
+	private FrameLayout mDecorView; // root of the popup's view tree, as AOSP PopupDecorView
+	private WindowManager.LayoutParams mDecorLayoutParams; // the decor view's window LayoutParams, as AOSP
 	private long popover; // native pointer to GtkPopover; 0 until made on the main thread (see gtk())
 
 	/* AOSP lets a PopupWindow be made and set up on any thread (an AutoCompleteTextView built on a worker thread
@@ -296,10 +299,13 @@ public class PopupWindow {
 		}
 	}
 
-	/* the view that is handed to the popover: the content view, or - with a background - a FrameLayout
-	 * around it that carries the background, as AOSP's PopupWindow.createBackgroundView() does, so that
-	 * the padding of the background (a nine-patch, an InsetDrawable) is not applied to the content view
-	 * itself, where ListPopupWindow would count it a second time */
+	/* the view that is handed to the popover is always a FrameLayout around the content, as AOSP's
+	 * PopupWindow.createDecorView() does: it carries the background (so that the padding of the
+	 * background, a nine-patch or an InsetDrawable, is not applied to the content view itself, where
+	 * ListPopupWindow would count it a second time) and the popup window's LayoutParams. AOSP gives
+	 * every popup's decor view WindowManager.LayoutParams via WindowManagerGlobal.addView(); app code
+	 * reads contentView.getRootView().getLayoutParams() as WindowManager.LayoutParams to change the
+	 * popup window's flags (e.g. FLAG_DIM_BEHIND), which was null without a decor view. */
 	private void updateBackgroundView() {
 		/* the popover lets go of the view it shows now, so that it can go into a new FrameLayout: GTK keeps a
 		 * widget with a parent where it is (PopupWindow(View) followed by setBackgroundDrawable()) */
@@ -307,29 +313,99 @@ public class PopupWindow {
 		/* AOSP draws the background drawable as the window's background; the frame of the GTK theme stands in
 		 * for it, so without a background or with a transparent one only the content shows */
 		gtk(() -> native_setTransparentBackground(popover, background != null ? background.getOpacity() == PixelFormat.TRANSPARENT : !mStyleBackground));
-		if (contentView == null)
+		if (contentView == null) {
+			if (mDecorView != null)
+				mDecorView.removeAllViews();
 			return;
+		}
 		if (contentView.getParent() instanceof ViewGroup)
 			((ViewGroup)contentView.getParent()).removeView(contentView);
-		View backgroundView = contentView;
-		if (background != null) {
-			final ViewGroup.LayoutParams layoutParams = contentView.getLayoutParams();
-			final int height = layoutParams != null && layoutParams.height == ViewGroup.LayoutParams.WRAP_CONTENT
-			                       ? ViewGroup.LayoutParams.WRAP_CONTENT
-			                       : ViewGroup.LayoutParams.MATCH_PARENT;
-			final FrameLayout wrapper = new FrameLayout(contentView.getContext());
-			wrapper.addView(contentView, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, height));
-			wrapper.setBackgroundDrawable(background);
-			backgroundView = wrapper;
+		if (mDecorView == null) {
+			mDecorView = new FrameLayout(contentView.getContext());
+			mDecorLayoutParams = createDecorLayoutParams();
+		} else {
+			mDecorView.removeAllViews();
 		}
-		mShownView = backgroundView;
-		applyWrapContent();
-		View shown = backgroundView;
-		gtk(() -> native_setContentView(popover, shown.gtkWidget()));
+		final ViewGroup.LayoutParams layoutParams = contentView.getLayoutParams();
+		final int height = layoutParams != null && layoutParams.height == ViewGroup.LayoutParams.WRAP_CONTENT
+		                       ? ViewGroup.LayoutParams.WRAP_CONTENT
+		                       : ViewGroup.LayoutParams.MATCH_PARENT;
+		mDecorView.addView(contentView, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, height));
+		mDecorView.setBackgroundDrawable(background);
+		syncDecorLayoutParams();
+		gtk(() -> native_setContentView(popover, mDecorView.gtkWidget()));
+	}
+
+	/* AOSP PopupWindow.createPopupLayoutParams()/computeFlags(): the popup's window attributes, kept on
+	 * its decor view's LayoutParams (flags updated from the popup's setters, preserving flags an app set) */
+	private WindowManager.LayoutParams createDecorLayoutParams() {
+		final WindowManager.LayoutParams lp = new WindowManager.LayoutParams();
+		lp.type = mWindowLayoutType;
+		lp.softInputMode = mSoftInputMode;
+		lp.width = mWidth;
+		lp.height = mHeight;
+		lp.format = background != null ? background.getOpacity() : PixelFormat.TRANSLUCENT;
+		lp.privateFlags |= WindowManager.LayoutParams.PRIVATE_FLAG_LAYOUT_CHILD_WINDOW_IN_PARENT_FRAME;
+		lp.flags = computeDecorFlags(lp.flags);
+		return lp;
+	}
+
+	private int computeDecorFlags(int curFlags) {
+		curFlags &= ~(WindowManager.LayoutParams.FLAG_IGNORE_CHEEK_PRESSES
+		              | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+		              | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+		              | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+		              | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+		              | WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
+		              | WindowManager.LayoutParams.FLAG_SPLIT_TOUCH
+		              | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+		              | WindowManager.LayoutParams.FLAG_LAYOUT_INSET_DECOR
+		              | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+		              | WindowManager.LayoutParams.FLAG_LAYOUT_ATTACHED_IN_DECOR);
+		if (mIgnoreCheekPress)
+			curFlags |= WindowManager.LayoutParams.FLAG_IGNORE_CHEEK_PRESSES;
+		if (!focusable) {
+			curFlags |= WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
+			if (input_method_mode == INPUT_METHOD_NEEDED)
+				curFlags |= WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM;
+		} else if (input_method_mode == INPUT_METHOD_NOT_NEEDED) {
+			curFlags |= WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM;
+		}
+		if (!mTouchable)
+			curFlags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+		if (mOutsideTouchable)
+			curFlags |= WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH;
+		if (!mClippingEnabled || mClipToScreen)
+			curFlags |= WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
+		if (isSplitTouchEnabled())
+			curFlags |= WindowManager.LayoutParams.FLAG_SPLIT_TOUCH;
+		if (mLayoutInScreen)
+			curFlags |= WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN;
+		if (mLayoutInsetDecor)
+			curFlags |= WindowManager.LayoutParams.FLAG_LAYOUT_INSET_DECOR;
+		if (!mTouchModal)
+			curFlags |= WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL;
+		if (mAttachedInDecor)
+			curFlags |= WindowManager.LayoutParams.FLAG_LAYOUT_ATTACHED_IN_DECOR;
+		return curFlags;
+	}
+
+	private void syncDecorLayoutParams() {
+		if (mDecorView == null || mDecorLayoutParams == null)
+			return;
+		mDecorLayoutParams.width = mWidth;
+		mDecorLayoutParams.height = mHeight;
+		mDecorLayoutParams.type = mWindowLayoutType;
+		mDecorLayoutParams.softInputMode = mSoftInputMode;
+		mDecorLayoutParams.format = background != null ? background.getOpacity() : PixelFormat.TRANSLUCENT;
+		mDecorLayoutParams.privateFlags |= WindowManager.LayoutParams.PRIVATE_FLAG_LAYOUT_CHILD_WINDOW_IN_PARENT_FRAME;
+		mDecorLayoutParams.flags = computeDecorFlags(mDecorLayoutParams.flags);
+		mDecorView.setLayoutParams(mDecorLayoutParams);
 	}
 
 	public void setInputMethodMode(int mode) {
 		input_method_mode = mode;
+		syncDecorLayoutParams();
 	}
 
 	public int getInputMethodMode() {
@@ -352,6 +428,7 @@ public class PopupWindow {
 		this.focusable = focusable;
 		gtk(() -> native_setFocusable(popover, focusable));
 		applyTouchModal();
+		syncDecorLayoutParams();
 	}
 
 	public boolean isFocusable() {
@@ -419,6 +496,7 @@ public class PopupWindow {
 	public void setOutsideTouchable(boolean touchable) {
 		mOutsideTouchable = touchable;
 		applyTouchModal();
+		syncDecorLayoutParams();
 	}
 
 	/* AOSP's PopupWindow is touch-modal unless told otherwise (mTouchModal): a focusable popup takes the presses
@@ -536,7 +614,7 @@ public class PopupWindow {
 			gtk(() -> native_setOnDismissListener(popover)); // to give the focus back on every dismissal
 			focusTakenFrom.dispatchRootWindowFocusChanged(false);
 		}
-		contentView.dispatchRootWindowFocusChanged(true);
+		contentView.getRootView().dispatchRootWindowFocusChanged(true);
 	}
 
 	/* the window below gets the focus back once the popup is gone; like the window manager, after
@@ -563,6 +641,7 @@ public class PopupWindow {
 	public void setTouchable(boolean touchable) {
 		mTouchable = touchable;
 		gtk(() -> native_setTouchable(popover, touchable));
+		syncDecorLayoutParams();
 	}
 
 	public void showAsDropDown(View anchor) {
@@ -652,6 +731,7 @@ public class PopupWindow {
 	public void setTouchModal(boolean touchModal) {
 		mTouchModal = touchModal;
 		applyTouchModal();
+		syncDecorLayoutParams();
 	}
 
 	public boolean isTouchModal() {
@@ -659,12 +739,14 @@ public class PopupWindow {
 	}
 
 	/* AOSP mIgnoreCheekPress and mLayoutInScreen only become window flags (FLAG_IGNORE_CHEEK_PRESSES,
-	 * FLAG_LAYOUT_IN_SCREEN) of the window AOSP would add; ATL's popover does not use them */
+	 * FLAG_LAYOUT_IN_SCREEN) of the window AOSP would add; ATL's popover does not use them, but the
+	 * decor view's LayoutParams carries them for apps that read the popup window's flags */
 	private boolean mIgnoreCheekPress = false;
 	private boolean mLayoutInScreen;
 
 	public void setIgnoreCheekPress() {
 		mIgnoreCheekPress = true;
+		syncDecorLayoutParams();
 	}
 
 	public boolean isLaidOutInScreen() {
@@ -673,6 +755,7 @@ public class PopupWindow {
 
 	public void setIsLaidOutInScreen(boolean enabled) {
 		mLayoutInScreen = enabled;
+		syncDecorLayoutParams();
 	}
 
 	public float getElevation() {
@@ -690,6 +773,7 @@ public class PopupWindow {
 
 	public void setWindowLayoutType(int layoutType) {
 		mWindowLayoutType = layoutType;
+		syncDecorLayoutParams();
 	}
 
 	public int getWindowLayoutType() {
@@ -698,6 +782,7 @@ public class PopupWindow {
 
 	public void setIsClippedToScreen(boolean enabled) {
 		mClipToScreen = enabled;
+		syncDecorLayoutParams();
 	}
 
 	public boolean isClippedToScreen() {
@@ -715,6 +800,7 @@ public class PopupWindow {
 	public void setAttachedInDecor(boolean enabled) {
 		mAttachedInDecor = enabled;
 		mAttachedInDecorSet = true;
+		syncDecorLayoutParams();
 	}
 
 	public boolean isAttachedInDecor() {
@@ -723,6 +809,7 @@ public class PopupWindow {
 
 	protected final void setLayoutInsetDecor(boolean enabled) {
 		mLayoutInsetDecor = enabled;
+		syncDecorLayoutParams();
 	}
 
 	protected final boolean isLayoutInsetDecor() {
@@ -752,42 +839,26 @@ public class PopupWindow {
 
 	public void setClippingEnabled(boolean enabled) {
 		mClippingEnabled = enabled;
+		syncDecorLayoutParams();
 	}
 
 	/** AOSP setWidth(): a size, MATCH_PARENT (the width of the app's window) or WRAP_CONTENT */
 	public void setWidth(int width) {
-		mWrapWidth = width == ViewGroup.LayoutParams.WRAP_CONTENT;
-		applyWrapContent();
 		mWidth = width;
+		syncDecorLayoutParams();
 		gtk(() -> native_setWidth(popover, width));
 	}
 
 	/** AOSP setHeight(): a size, MATCH_PARENT (the height of the app's window) or WRAP_CONTENT */
 	public void setHeight(int height) {
-		mWrapHeight = height == ViewGroup.LayoutParams.WRAP_CONTENT;
-		applyWrapContent();
 		mHeight = height;
+		syncDecorLayoutParams();
 		gtk(() -> native_setHeight(popover, height));
 	}
 
-	private boolean mWrapWidth, mWrapHeight;
-	private int mWidth, mHeight; // for getWidth()/getHeight() off the main thread
+	private int mWidth = ViewGroup.LayoutParams.WRAP_CONTENT;
+	private int mHeight = ViewGroup.LayoutParams.WRAP_CONTENT; // for getWidth()/getHeight() off the main thread
 	private boolean mTouchable = true; // for isTouchable() off the main thread
-	private View mShownView;
-	private ViewGroup.LayoutParams mWrapParams;
-
-	/* AOSP gives the popup's decor view window LayoutParams of mWidth x mHeight, so a WRAP_CONTENT popup is as
-	 * big as its content measures. ATL's popover shows the view directly; a view without LayoutParams would be
-	 * MATCH_PARENT there and never measured, so it gets those of the window */
-	private void applyWrapContent() {
-		if (mShownView == null || (!mWrapWidth && !mWrapHeight))
-			return;
-		ViewGroup.LayoutParams params = mShownView.getLayoutParams();
-		if (params == null || params == mWrapParams)
-			mShownView.setLayoutParams(mWrapParams = new ViewGroup.LayoutParams(
-			    mWrapWidth ? ViewGroup.LayoutParams.WRAP_CONTENT : ViewGroup.LayoutParams.MATCH_PARENT,
-			    mWrapHeight ? ViewGroup.LayoutParams.WRAP_CONTENT : ViewGroup.LayoutParams.MATCH_PARENT));
-	}
 
 	public int getWidth() {
 		return gtkReady() ? native_getWidth(popover) : mWidth;
@@ -862,6 +933,7 @@ public class PopupWindow {
 
 	public void setSoftInputMode(int mode) {
 		mSoftInputMode = mode;
+		syncDecorLayoutParams();
 	}
 
 	public int getSoftInputMode() {
@@ -946,5 +1018,6 @@ public class PopupWindow {
 
 	public void setSplitTouchEnabled(boolean enabled) {
 		mSplitTouchEnabled = enabled ? 1 : 0;
+		syncDecorLayoutParams();
 	}
 }
