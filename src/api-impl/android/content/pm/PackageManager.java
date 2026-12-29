@@ -3683,8 +3683,19 @@ public class PackageManager {
 	 * @return Drawable Image of the icon.
 	 */
 	public Drawable getDefaultActivityIcon() {
-		// AOSP ApplicationPackageManager.getDefaultActivityIcon(): sym_def_app_icon of the framework resources
-		return android.content.res.Resources.getSystem().getDrawable(com.android.internal.R.drawable.sym_def_app_icon);
+		// AOSP ApplicationPackageManager.getDefaultActivityIcon(): sym_def_app_icon of the framework resources.
+		// Older targetSdk configs (the prebuilt framework-res v26 adaptive icon) may not have the drawable entry,
+		// so try the mipmap form and finally return null instead of aborting the caller's onCreate().
+		android.content.res.Resources system = android.content.res.Resources.getSystem();
+		try {
+			return system.getDrawable(com.android.internal.R.drawable.sym_def_app_icon);
+		} catch (android.content.res.Resources.NotFoundException e) {
+			try {
+				return system.getDrawable(com.android.internal.R.mipmap.sym_def_app_icon);
+			} catch (android.content.res.Resources.NotFoundException e2) {
+				return null;
+			}
+		}
 	}
 
 	/**

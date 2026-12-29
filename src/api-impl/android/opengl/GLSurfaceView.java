@@ -160,6 +160,9 @@ import javax.microedition.khronos.opengles.GL10;
 public class GLSurfaceView extends SurfaceView implements SurfaceHolder.Callback2 {
 	private final static String TAG = "GLSurfaceView";
 	private final static boolean LOG_ATTACH_DETACH = true;
+	/* ATL_DIRECT_EGL: the GL thread creates the Wayland surface through the main loop; the main thread
+	 * must not wait for the render thread here or both block each other */
+	private static final boolean sDirectEgl = System.getenv("ATL_DIRECT_EGL") != null;
 	private final static boolean LOG_THREADS = true;
 	private final static boolean LOG_PAUSE_RESUME = true;
 	private final static boolean LOG_SURFACE = true;
@@ -1770,6 +1773,8 @@ public class GLSurfaceView extends SurfaceView implements SurfaceHolder.Callback
 				}
 
 				sGLThreadManager.notifyAll();
+				if (sDirectEgl)
+					return;
 
 				// Wait for thread to react to resize and render a frame
 				while (!mExited && !mPaused && !mRenderComplete && ableToDraw()) {

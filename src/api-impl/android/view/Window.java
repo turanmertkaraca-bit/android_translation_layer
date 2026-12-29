@@ -954,7 +954,9 @@ public class Window {
 		if ((mResourcesSetFlags & FLAG_RESOURCE_SET_ICON) != 0 || (mIconRes != 0 && !mDecorContentParent.hasIcon())) {
 			mDecorContentParent.setIcon(mIconRes);
 		} else if ((mResourcesSetFlags & FLAG_RESOURCE_SET_ICON) == 0 && mIconRes == 0 && !mDecorContentParent.hasIcon()) {
-			mDecorContentParent.setIcon(getContext().getPackageManager().getDefaultActivityIcon());
+			Drawable defaultIcon = getContext().getPackageManager().getDefaultActivityIcon();
+			if (defaultIcon != null)
+				mDecorContentParent.setIcon(defaultIcon);
 			mResourcesSetFlags |= FLAG_RESOURCE_SET_ICON_FALLBACK;
 		}
 		if ((mResourcesSetFlags & FLAG_RESOURCE_SET_LOGO) != 0 || (mLogoRes != 0 && !mDecorContentParent.hasLogo()))
@@ -1986,7 +1988,9 @@ public class Window {
 				mDecorContentParent.setIcon(resId);
 				mResourcesSetFlags &= ~FLAG_RESOURCE_SET_ICON_FALLBACK;
 			} else {
-				mDecorContentParent.setIcon(getContext().getPackageManager().getDefaultActivityIcon());
+				Drawable defaultIcon = getContext().getPackageManager().getDefaultActivityIcon();
+				if (defaultIcon != null)
+					mDecorContentParent.setIcon(defaultIcon);
 				mResourcesSetFlags |= FLAG_RESOURCE_SET_ICON_FALLBACK;
 			}
 		}
