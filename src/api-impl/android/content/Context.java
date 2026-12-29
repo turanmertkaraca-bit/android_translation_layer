@@ -1068,7 +1068,9 @@ public abstract class Context {
 	public void unregisterReceiver(BroadcastReceiver receiver) {
 		boolean registered = receiverRegistrations.removeAll(receiverOwner(this), receiver);
 		if (!registered) {
-			Slog.w(TAG, "unregisterReceiver: receiver not registered: " + receiver);
+			/* AOSP LoadedApk.forgetReceiverDispatcher() only throws IllegalArgumentException here, without
+			 * logging: apps legitimately call this in a try/catch when registration was conditional (SDL's
+			 * HIDDeviceManager shuts down its Bluetooth receiver even when it never registered it). */
 			throw new IllegalArgumentException("Receiver not registered: " + receiver);
 		}
 	}
