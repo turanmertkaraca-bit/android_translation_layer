@@ -42,7 +42,9 @@ JNIEXPORT jint JNICALL Java_android_os_Vibrator_native_1constructor(JNIEnv *env,
 
 	device_file = find_vibrator();
 	if (!device_file) {
-		g_log(NULL, G_LOG_LEVEL_WARNING, "no feedbackd-recognized vibrator found");
+		/* a device without a vibrator is normal; Vibrator.hasVibrator() reports false */
+		if (getenv("ATL_DEBUG_VIBRATOR"))
+			fprintf(stderr, "ATL: no feedbackd-recognized vibrator found\n");
 		return -1;
 	}
 
