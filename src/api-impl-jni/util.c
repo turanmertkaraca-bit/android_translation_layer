@@ -350,6 +350,13 @@ static void set_label_content(GtkLabel *label, const char *str, gboolean markup)
 	}
 }
 
+/* Whether GTK has allocated the widget (a visible child added during a layout/transition may be snapshotted
+ * before its first allocation; gtk_widget_snapshot_child() warns and drops it then, so skip it ourselves) */
+gboolean atl_widget_has_size(GtkWidget *widget)
+{
+	return widget && gtk_widget_get_width(widget) > 0 && gtk_widget_get_height(widget) > 0;
+}
+
 /* Some functions call gtk_widget_queue_allocate or similar internally.
  * To prevent that from breaking the snapshotting process, when called at the wrong time,
  * we have to follow those functions with this pile of hacks that will unset the problematic flags. */

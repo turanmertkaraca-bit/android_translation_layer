@@ -368,7 +368,7 @@ void atl_snapshot_shadow(GdkSnapshot *snapshot, const graphene_rect_t *rect, flo
  * horizontally (ATL knows no display position) at lightY and lightZ */
 void wrapper_widget_snapshot_shadow(GtkWidget *parent, GtkWidget *child, GdkSnapshot *snapshot)
 {
-	if (!WRAPPER_IS_WIDGET(child) || !gtk_widget_get_visible(child))
+	if (!WRAPPER_IS_WIDGET(child) || !gtk_widget_get_visible(child) || !atl_widget_has_size(child))
 		return;
 	WrapperWidget *wrapper = WRAPPER_WIDGET(child);
 	if (wrapper->singular_matrix)
@@ -559,7 +559,8 @@ static void wrapper_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
 		GtkWidget *widget = &wrapper->parent_instance;
 		GtkWidget *child = gtk_widget_get_first_child(widget);
 		while (child) {
-			gtk_widget_snapshot_child(widget, child, snapshot);
+			if (atl_widget_has_size(child))
+				gtk_widget_snapshot_child(widget, child, snapshot);
 			child = gtk_widget_get_next_sibling(child);
 		}
 	}

@@ -910,10 +910,9 @@ ANativeWindow *ANativeWindow_fromSurface(JNIEnv *env, jobject surface)
 	native_window->width = width;
 	native_window->height = height;
 
-	/* ATL_DIRECT_EGL: a subsurface of GTK's toplevel, made on the main thread; if it cannot be made (no
-	 * subcompositor, widget left the window), the normal ATL surface path still works */
-	if (getenv("ATL_DIRECT_EGL"))
-		run_on_main_thread(direct_egl_window, native_window);
+	/* ATL_DIRECT_EGL is disabled: the direct Wayland subsurface rendered black (the default shared-texture
+	 * path through GtkGraphicsOffload/GdkGLTexture is the supported one). Do not read the environment variable;
+	 * direct_egl_window() is kept only for reference. */
 	return native_window;
 }
 

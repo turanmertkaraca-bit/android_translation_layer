@@ -1308,19 +1308,8 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
 	GtkDropTarget *drop_target = gtk_drop_target_new(G_TYPE_STRING, GDK_ACTION_COPY);
 	g_signal_connect(drop_target, "drop", G_CALLBACK(on_drop), NULL);
 	gtk_widget_add_controller(window, GTK_EVENT_CONTROLLER(drop_target));
-	if (!atl_process_name)
-		gtk_window_present(GTK_WINDOW(window));
 
-	// set package name as application id for window icon on Wayland. Needs a {package_name}.desktop file defining the icon
-	const char *app_id = g_application_get_application_id(G_APPLICATION(app));
-	GdkToplevel *toplevel = GDK_TOPLEVEL(gtk_native_get_surface(GTK_NATIVE(window)));
-	if (GDK_IS_WAYLAND_TOPLEVEL(toplevel) && !d->apk_instrumentation_class && !strcmp(app_id, "com.example.demo_application")) {
-		gdk_wayland_toplevel_set_application_id(GDK_WAYLAND_TOPLEVEL(toplevel), package_name);
-	}
-
-	if (!atl_process_name) // in another process, once its window shows (Activity.nativeShowWindowFor())
-		update_config_for_window(GTK_WINDOW(window));
-
+	/* the icons go on before realize, so the realize handler below is connected in time */
 	if (!d->apk_instrumentation_class && app_icon_path) {
 		char *app_icon_path_full = malloc(strlen(app_data_dir) + 1 + strlen(app_icon_path) + 1); // +1 for /, +1 for NULL
 		sprintf(app_icon_path_full, "%s/%s", app_data_dir, app_icon_path);
@@ -1354,10 +1343,34 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
 		}
 	}
 
+	/* Realize the window (surface, monitor/config, app id) without mapping it yet: the activity's onCreate()
+	 * and onResume() run first (as AOSP shows the window after onResume()), and a fullscreen request made there
+	 * is forwarded before the first map. Phoc/Phosh only grants xdg_toplevel fullscreen requests that arrive
+	 * before the window is mapped; calling gtk_window_fullscreen() after present() left the GTK CSD shadow
+	 * margins around the app (14/12 px black borders in fullscreen games). */
+	if (!atl_process_name)
+		gtk_widget_realize(GTK_WINDOW(window));
+
+	// set package name as application id for window icon on Wayland. Needs a {package_name}.desktop file defining the icon
+	const char *app_id = g_application_get_application_id(G_APPLICATION(app));
+	GdkSurface *window_surface = gtk_native_get_surface(GTK_NATIVE(window));
+	GdkToplevel *toplevel = window_surface ? GDK_TOPLEVEL(window_surface) : NULL;
+	if (toplevel && GDK_IS_WAYLAND_TOPLEVEL(toplevel) && !d->apk_instrumentation_class && !strcmp(app_id, "com.example.demo_application")) {
+		gdk_wayland_toplevel_set_application_id(GDK_WAYLAND_TOPLEVEL(toplevel), package_name);
+	}
+
+	if (!atl_process_name) // in another process, once its window shows (Activity.nativeShowWindowFor())
+		update_config_for_window(GTK_WINDOW(window));
+
 	if (!d->apk_instrumentation_class && !atl_process_name) {
 		activity_start(env, activity_object);
+		if (GPOINTER_TO_INT(g_object_get_data(G_OBJECT(window), "atl-fullscreen-before-map")))
+			gtk_window_fullscreen(GTK_WINDOW(window));
+		gtk_window_present(GTK_WINDOW(window));
 
 		g_timeout_add(10, G_SOURCE_FUNC(hacky_on_window_focus_changed_callback), env);
+	} else if (!atl_process_name) {
+		gtk_window_present(GTK_WINDOW(window));
 	}
 
 	jobject input_queue_callback = g_object_get_data(G_OBJECT(window), "input_queue_callback");

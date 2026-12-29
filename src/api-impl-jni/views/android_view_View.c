@@ -12,6 +12,8 @@
 #include "../generated_headers/android_view_MotionEvent.h"
 #include "../generated_headers/android_view_View.h"
 
+extern GtkWindow *window;
+
 #define JAVA_ENUM_CLASS android_view_MotionEvent
 enum {
 	JAVA_ENUM(ACTION_DOWN),
@@ -92,6 +94,8 @@ static void java_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
 {
 	for (GtkWidget *child = gtk_widget_get_first_child(widget); child; child = gtk_widget_get_next_sibling(child)) {
 		if (WRAPPER_IS_WIDGET(child) && WRAPPER_WIDGET(child)->gone && !WRAPPER_WIDGET(child)->animating)
+			continue;
+		if (!atl_widget_has_size(child))
 			continue;
 		wrapper_widget_snapshot_shadow(widget, child, snapshot);
 		gtk_widget_snapshot_child(widget, child, snapshot);
@@ -1563,7 +1567,7 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1drawBackground(JNIEnv *env
 {
 	WrapperWidget *wrapper = WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr))));
 	GdkSnapshot *snapshot = GDK_SNAPSHOT(_PTR(snapshot_ptr));
-	if (wrapper->background)
+	if (wrapper->background && atl_widget_has_size(wrapper->background))
 		gtk_widget_snapshot_child(&wrapper->parent_instance, wrapper->background, snapshot);
 }
 
@@ -1571,12 +1575,18 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1drawContent(JNIEnv *env, j
 {
 	WrapperWidget *wrapper = WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr))));
 	GdkSnapshot *snapshot = GDK_SNAPSHOT(_PTR(snapshot_ptr));
-	gtk_widget_snapshot_child(&wrapper->parent_instance, wrapper->child, snapshot);
+	if (wrapper->child && atl_widget_has_size(wrapper->child))
+		gtk_widget_snapshot_child(&wrapper->parent_instance, wrapper->child, snapshot);
 }
 
 static void apply_window_fullscreen(GtkWidget *widget, gboolean fullscreen)
 {
 	GtkWindow *window = GTK_WINDOW(gtk_widget_get_native(widget));
+	if (getenv("ATL_DEBUG_FULLSCREEN"))
+		fprintf(stderr, "ATL fullscreen request=%d native=%p realized=%d visible=%d fullscreened=%d\n",
+		        fullscreen, (void *)window, gtk_widget_get_realized(widget),
+		        window ? gtk_widget_get_visible(GTK_WIDGET(window)) : 0,
+		        window ? gtk_window_is_fullscreen(window) : 0);
 	if (!window)
 		return;
 	if (fullscreen) {
@@ -1628,6 +1638,8 @@ JNIEXPORT void JNICALL Java_android_view_View_nativeSetFullscreen(JNIEnv *env, j
 		g_signal_connect(widget, "realize", G_CALLBACK(on_widget_realize_apply_fullscreen), NULL);
 		g_object_set_data(G_OBJECT(widget), "atl-fullscreen-realize-handler", GINT_TO_POINTER(1));
 	}
+	if (window && !gtk_widget_get_visible(GTK_WIDGET(window)))
+		g_object_set_data(G_OBJECT(window), "atl-fullscreen-before-map", GINT_TO_POINTER(fullscreen ? 1 : 0));
 	if (gtk_widget_get_realized(widget))
 		apply_window_fullscreen(widget, fullscreen);
 }
@@ -1827,6 +1839,8 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1keep_1screen_1on(JNIEnv *e
 		cookie = gtk_application_inhibit(application, window, flags, "keep-screen-on");
 		g_object_set_data(G_OBJECT(widget), "keep-screen-on-cookie", GINT_TO_POINTER(cookie));
 	}
+	if (getenv("ATL_DEBUG_KEEP_SCREEN_ON"))
+		fprintf(stderr, "ATL keep-screen-on enable=%d cookie=%u\n", enable ? 1 : 0, cookie);
 }
 
 JNIEXPORT jboolean JNICALL Java_android_view_View_nativeIsAttachedToWindow(JNIEnv *env, jobject this, jlong widget_ptr)

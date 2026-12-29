@@ -85,18 +85,6 @@ static void surface_view_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapsho
 			snapshot_layer(snapshot, &g_array_index(surface_view_widget->layers, struct surface_view_layer, i), scale_x, scale_y);
 		gtk_snapshot_pop(snapshot);
 	}
-#if (GTK_MAJOR_VERSION >= 4 && GTK_MINOR_VERSION >= 22)
-	/* with direct EGL, only punch a hole when nothing (e.g. MediaCodec) gave us a texture to draw */
-	if (getenv("ATL_DIRECT_EGL") && !surface_view_widget->texture && !surface_view_widget->layers) {
-		graphene_rect_t bounds = GRAPHENE_RECT_INIT(0, 0, gtk_widget_get_width(widget), gtk_widget_get_height(widget));
-		/* the exact color doesn't really matter with GSK_PORTER_DUFF_CLEAR */
-		GskRenderNode *hole = gsk_color_node_new(&(GdkRGBA){0, 0, 0, 0}, &bounds);
-		GskRenderNode *mask = gsk_color_node_new(&(GdkRGBA){1, 1, 1, 1}, &bounds);
-		GskRenderNode *holepunch = gsk_composite_node_new(hole, mask, GSK_PORTER_DUFF_CLEAR);
-		gtk_snapshot_append_node(snapshot, holepunch);
-		return;
-	}
-#endif
 	if (surface_view_widget->texture) {
 		graphene_rect_t bounds = GRAPHENE_RECT_INIT(0, 0, gtk_widget_get_width(widget), gtk_widget_get_height(widget));
 		if (surface_view_widget->needs_flip) {

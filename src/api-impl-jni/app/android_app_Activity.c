@@ -252,7 +252,8 @@ static void atl_pages_snapshot(GtkWidget *widget, GtkSnapshot *snapshot)
 			continue;
 		if (child == self->dim_page && self->dim > 0)
 			gtk_snapshot_append_color(snapshot, &(GdkRGBA){0, 0, 0, self->dim}, &bounds);
-		gtk_widget_snapshot_child(widget, child, snapshot);
+		if (atl_widget_has_size(child))
+			gtk_widget_snapshot_child(widget, child, snapshot);
 	}
 	if (!self->dim_page && self->dim > 0)
 		gtk_snapshot_append_color(snapshot, &(GdkRGBA){0, 0, 0, self->dim}, &bounds);
