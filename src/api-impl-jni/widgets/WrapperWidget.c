@@ -276,6 +276,12 @@ void wrapper_widget_allocate(GtkWidget *widget, int width, int height, int basel
 	}
 	if (wrapper->background)
 		gtk_widget_size_allocate(wrapper->background, &allocation, baseline);
+	/* children may be allocated 0x0 (a Java widget whose Android layout manages the views, or a wrapper that
+	 * draws through Android layout): GTK has still allocated them, so they are safe to snapshot */
+	if (wrapper->child && gtk_widget_get_visible(wrapper->child))
+		g_object_set_data(G_OBJECT(wrapper->child), "atl-gtk-allocated", GINT_TO_POINTER(1));
+	if (wrapper->background && gtk_widget_get_visible(wrapper->background))
+		g_object_set_data(G_OBJECT(wrapper->background), "atl-gtk-allocated", GINT_TO_POINTER(1));
 	atl_layout_phase_depth--;
 }
 

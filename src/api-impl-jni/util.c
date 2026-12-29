@@ -361,6 +361,8 @@ gboolean atl_widget_has_size(GtkWidget *widget)
 		return FALSE;
 	if (WRAPPER_IS_WIDGET(widget))
 		return WRAPPER_WIDGET(widget)->gtk_allocated;
+	if (g_object_get_data(G_OBJECT(widget), "atl-gtk-allocated"))
+		return TRUE;
 	return gtk_widget_get_width(widget) > 0 && gtk_widget_get_height(widget) > 0;
 }
 
