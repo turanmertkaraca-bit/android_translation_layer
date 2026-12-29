@@ -1349,7 +1349,7 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
 	 * before the window is mapped; calling gtk_window_fullscreen() after present() left the GTK CSD shadow
 	 * margins around the app (14/12 px black borders in fullscreen games). */
 	if (!atl_process_name)
-		gtk_widget_realize(GTK_WINDOW(window));
+		gtk_widget_realize(GTK_WIDGET(window));
 
 	// set package name as application id for window icon on Wayland. Needs a {package_name}.desktop file defining the icon
 	const char *app_id = g_application_get_application_id(G_APPLICATION(app));
