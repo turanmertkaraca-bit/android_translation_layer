@@ -65,6 +65,15 @@ static GtkWidget *orientation_root;
 static int orientation_logical_display_width;
 static int orientation_logical_display_height;
 
+static gboolean debug_orientation(void)
+{
+	static int enabled = -1;
+	if (enabled < 0)
+		enabled = getenv("ATL_DEBUG_ORIENTATION") != NULL;
+	return enabled;
+}
+#define ORIENT_DEBUG(...) do { if (debug_orientation()) fprintf(stderr, "ATL orientation: " __VA_ARGS__); } while (0)
+
 static void atl_orientation_measure(GtkWidget *widget, GtkOrientation orientation, int for_size, int *minimum, int *natural, int *minimum_baseline, int *natural_baseline)
 {
 	AtlOrientation *self = ATL_ORIENTATION(widget);
@@ -94,8 +103,12 @@ static void atl_orientation_size_allocate(GtkWidget *widget, int width, int heig
 		double offset_y = (height - self->logical_height * scale) / 2.0;
 		GskTransform *transform = gsk_transform_translate(NULL, &GRAPHENE_POINT_INIT(offset_x, offset_y));
 		transform = gsk_transform_scale(transform, scale, scale);
+		ORIENT_DEBUG("size_allocate %dx%d logical=%dx%d scale=%.4f offset=%.1f,%.1f child_allocated_before=%dx%d\n",
+		             width, height, self->logical_width, self->logical_height, scale, offset_x, offset_y,
+		             gtk_widget_get_width(self->child), gtk_widget_get_height(self->child));
 		gtk_widget_allocate(self->child, self->logical_width, self->logical_height, -1, transform);
 	} else {
+		ORIENT_DEBUG("size_allocate %dx%d passive\n", width, height);
 		gtk_widget_allocate(self->child, width, height, -1, NULL);
 	}
 }
@@ -233,6 +246,8 @@ void activity_window_apply_orientation(JNIEnv *env, jobject activity, GtkWindow 
 	gboolean monitor_landscape = geometry.width >= geometry.height;
 	gboolean rotate = (orientation_is_portrait(requested) && !monitor_landscape) ||
 	                 (orientation_is_landscape(requested) && monitor_landscape);
+	ORIENT_DEBUG("apply requested=%d native_surface=%d monitor=%dx%d rotate=%d root=%p\n",
+	             requested, native_surface, geometry.width, geometry.height, rotate, (void *)orientation_root);
 	AtlOrientation *root = ATL_ORIENTATION(orientation_root);
 	if (rotate) {
 		int logical_width = geometry.height;
