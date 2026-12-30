@@ -65,6 +65,10 @@ char *atl_framework_string(JNIEnv *env, jobject context, const char *name);
 extern int snapshot_in_progress;
 extern int atl_layout_phase_depth;
 void atl_ensure_widget_snapshotability(GtkWidget *widget);
+/* Java String (UTF-16) to standard UTF-8 for GTK: GetStringUTFChars() returns JNI modified UTF-8, where
+ * supplementary characters are surrogate pairs encoded as 3-byte sequences, which GTK/Pango rejects (text
+ * would not be set at all, e.g. names with emoji). The result is g_free(). */
+char *atl_jstring_to_utf8(JNIEnv *env, jstring str);
 void atl_safe_gtk_label_set_text(GtkLabel *label, const char *str);
 void atl_safe_gtk_label_set_markup(GtkLabel *label, const char *markup);
 void atl_flush_pending_label_content(GtkWidget *widget);

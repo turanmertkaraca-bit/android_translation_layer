@@ -40,8 +40,7 @@ static gboolean on_toggled(GtkCheckButton *self, gpointer user_data)
 JNIEXPORT void JNICALL Java_android_widget_RadioButton_native_1setText(JNIEnv *env, jobject this, jlong widget_ptr, jstring text)
 {
 	GtkCheckButton *button = GTK_CHECK_BUTTON(_PTR(widget_ptr));
-	const char *text_str = text ? (*env)->GetStringUTFChars(env, text, NULL) : NULL;
+	char *text_str = atl_jstring_to_utf8(env, text);
 	gtk_check_button_set_label(button, text_str);
-	if (text)
-		(*env)->ReleaseStringUTFChars(env, text, text_str);
+	g_free(text_str);
 }

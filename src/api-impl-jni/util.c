@@ -419,6 +419,28 @@ void atl_ensure_widget_snapshotability(GtkWidget *widget)
 	}
 }
 
+char *atl_jstring_to_utf8(JNIEnv *env, jstring str)
+{
+	if (!str)
+		return NULL;
+	const jchar *chars = (*env)->GetStringChars(env, str, NULL);
+	if (!chars)
+		return NULL;
+	jsize len = (*env)->GetStringLength(env, str);
+	GError *error = NULL;
+	char *utf8 = g_utf16_to_utf8((const gunichar2 *)chars, len, NULL, NULL, &error);
+	(*env)->ReleaseStringChars(env, str, chars);
+	if (!utf8) {
+		/* unpaired surrogate: keep as much as possible, with U+FFFD for the invalid part */
+		const char *mutf8 = (*env)->GetStringUTFChars(env, str, NULL);
+		utf8 = g_utf8_make_valid(mutf8 ? mutf8 : "", -1);
+		if (mutf8)
+			(*env)->ReleaseStringUTFChars(env, str, mutf8);
+		g_clear_error(&error);
+	}
+	return utf8;
+}
+
 void atl_safe_gtk_label_set_text(GtkLabel *label, const char *str)
 {
 	set_label_content(label, str, FALSE);

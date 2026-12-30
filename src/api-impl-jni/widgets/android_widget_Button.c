@@ -37,9 +37,9 @@ JNIEXPORT void JNICALL Java_android_widget_Button_native_1setText(JNIEnv *env, j
 {
 	GtkButton *button = GTK_BUTTON(_PTR(widget_ptr));
 
-	const char *nativeText = ((*env)->GetStringUTFChars(env, text, NULL));
-	atl_safe_gtk_label_set_text(box_get_label(env, gtk_button_get_child(button)), nativeText);
-	((*env)->ReleaseStringUTFChars(env, text, nativeText));
+	char *nativeText = atl_jstring_to_utf8(env, text);
+	atl_safe_gtk_label_set_text(box_get_label(env, gtk_button_get_child(button)), nativeText ?: "");
+	g_free(nativeText);
 }
 
 JNIEXPORT void JNICALL Java_android_widget_Button_native_1setTextSize(JNIEnv *env, jobject this, jlong widget_ptr, jfloat size)

@@ -338,9 +338,27 @@ public final class ATLLoadedApp {
 		pkg.applicationInfo.publicSourceDir = mainApk;
 		setSplits(pkg.applicationInfo, mainApk, apkPaths);
 		parseSplitApks(packageParser, pkg, mainApk, classLoader, outError);
-		if (primary)
+		if (primary) {
 			primary_loading_pkg = pkg;
+			registerProfile(apkPaths);
+		}
 		return new ATLLoadedApp(track(resources, null), classLoader, pkg);
+	}
+
+	/* ART's ProfileSaver records hot methods only for code paths registered by the framework, as
+	 * ActivityThread does with VMRuntime.registerAppInfo(profile, codePaths) after loading an app.
+	 * ATL passes -Djava.class.path (not -cp), so the runtime starts with no class path and the
+	 * profile saver would otherwise have nothing to record. ATL_PROFILE_PATH names the output
+	 * profile file (must exist, e.g. touched or seeded with the baseline profile by the starter). */
+	private static void registerProfile(String[] codePaths) {
+		String profile = System.getenv("ATL_PROFILE_PATH");
+		if (profile == null || profile.isEmpty())
+			return;
+		try {
+			dalvik.system.VMRuntime.registerAppInfo(profile, codePaths);
+		} catch (Throwable t) {
+			Slog.w(TAG, "registerAppInfo(" + profile + ") failed", t);
+		}
 	}
 
 	/* like PackageParser.parseClusterPackage(): the manifest of each split, with the assets of the split, the base and

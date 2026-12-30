@@ -71,9 +71,9 @@ static gboolean on_state_set(GtkSwitch *self, gboolean state, gpointer user_data
 JNIEXPORT void JNICALL Java_android_widget_CompoundButton_native_1setText(JNIEnv *env, jobject this, jlong widget_ptr, jstring text)
 {
 	GtkLabel *label = GTK_LABEL(gtk_widget_get_first_child(_PTR(widget_ptr)));
-	const char *nativeText = (*env)->GetStringUTFChars(env, text, NULL);
-	gtk_label_set_text(label, nativeText);
-	(*env)->ReleaseStringUTFChars(env, text, nativeText);
+	char *nativeText = atl_jstring_to_utf8(env, text);
+	gtk_label_set_text(label, nativeText ?: "");
+	g_free(nativeText);
 }
 
 #define CSS_RGBA(color) ((color) >> 16) & 0xFF, ((color) >> 8) & 0xFF, (color) & 0xFF, (((color) >> 24) & 0xFF) / 255.0

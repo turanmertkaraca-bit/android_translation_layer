@@ -61,10 +61,9 @@ JNIEXPORT jlong JNICALL Java_android_widget_TextView_native_1constructor(JNIEnv 
 
 JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setText(JNIEnv *env, jobject this, jobject charseq)
 {
-	const char *text = charseq ? (*env)->GetStringUTFChars(env, charseq, NULL) : NULL;
+	char *text = atl_jstring_to_utf8(env, charseq);
 	atl_safe_gtk_label_set_text(box_get_label(env, _PTR(_GET_LONG_FIELD(this, "widget"))), text ?: "");
-	if (text)
-		(*env)->ReleaseStringUTFChars(env, charseq, text);
+	g_free(text);
 }
 
 /* we kinda need per-widget css */
@@ -292,9 +291,9 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setMarkup(JNIEnv *en
 	GtkLabel *label = box_get_label(env, _PTR(_GET_LONG_FIELD(this, "widget")));
 	if (!label)
 		return;
-	const char *markup = (*env)->GetStringUTFChars(env, markup_jstr, NULL);
-	gtk_label_set_markup(label, markup);
-	(*env)->ReleaseStringUTFChars(env, markup_jstr, markup);
+	char *markup = atl_jstring_to_utf8(env, markup_jstr);
+	gtk_label_set_markup(label, markup ?: "");
+	g_free(markup);
 
 	PangoAttrList *pango_attrs = pango_attr_list_new();
 	pango_attr_list_insert(pango_attrs, pango_attr_font_features_new("tnum"));

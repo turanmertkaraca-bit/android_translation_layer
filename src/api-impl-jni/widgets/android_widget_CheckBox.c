@@ -42,7 +42,7 @@ JNIEXPORT void JNICALL Java_android_widget_CheckBox_native_1setText(JNIEnv *env,
 		gtk_check_button_set_label(button, NULL);
 		return;
 	}
-	const char *text_str = (*env)->GetStringUTFChars(env, text, NULL);
+	char *text_str = atl_jstring_to_utf8(env, text);
 	gtk_check_button_set_label(button, text_str);
-	(*env)->ReleaseStringUTFChars(env, text, text_str);
+	g_free(text_str);
 }
