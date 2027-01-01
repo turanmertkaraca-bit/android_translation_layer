@@ -42,16 +42,26 @@ void _AssetManager_unlock(struct AssetManager **asset_manager)
 	AssetManager_lock(asset_manager); \
 	__attribute__((__cleanup__(_AssetManager_unlock))) struct AssetManager *_RESERVED_am = asset_manager;
 
-/* Resource ID 0 means "none" (aapt never assigns it). libandroidfw's AssetManager2::FindEntry logs
- * "Invalid resource ID 0x00000000." at error level for it, which apps probing optional resources trigger many
- * times. Treat ID 0 as not found before reaching libandroidfw, like an unknown resource; nonzero invalid IDs
- * still go through and keep their diagnostic.
+/* Resource IDs are 0xPPTTEEEE with a nonzero package byte (aapt starts package IDs at 1: 0x01 framework,
+ * 0x7f app, and dynamic/shared packages get assigned nonzero IDs). Package byte 0 means "none" (ID 0) or
+ * is not a resource ID at all (apps pass Android view IDs such as 0x000000c8 to resource lookups).
+ * libandroidfw's AssetManager2::FindEntry logs "Invalid resource ID 0x%08x." at error level for any ID whose
+ * package byte is 0, which apps probing optional resources or passing view IDs trigger many times. Treat
+ * any resource ID with package byte 0 as not found before reaching libandroidfw, like an unknown resource;
+ * invalid IDs with a nonzero package byte still go through and keep their diagnostic.
  *
  * The same lookup is also made inside libandroidfw's AttributeResolution (ApplyStyle/ResolveAttrs) when a
  * default style theme attribute or a layout's style="?attr/..." resolves to @null, which aapt encodes as a
- * TYPE_REFERENCE with data 0: GetStyleBag()/GetXmlStyleBag() pass it to ResolveBag()/GetBag() -> FindEntry(0).
- * struct style_value below and the *_safe functions mirror libandroidfw's AttributeResolution.cpp but treat
- * a null reference as "no bag" without the GetBag(0) call, preserving fallback, flags and nonzero diagnostics. */
+ * TYPE_REFERENCE with data 0, or to another package-byte-0 ID: GetStyleBag()/GetXmlStyleBag() pass it to
+ * ResolveBag()/GetBag() -> FindEntry(). struct style_value below and the *_safe functions mirror
+ * libandroidfw's AttributeResolution.cpp but treat zero-package IDs as "no bag"/not found without the
+ * FindEntry call, preserving fallback, flags and nonzero diagnostics. */
+
+/* true for ID 0 and for any ID whose package byte is 0 (Java: (ident >>> 24) == 0) */
+static inline bool resource_id_has_zero_package(uint32_t ident)
+{
+	return (ident >> 24) == 0;
+}
 
 /* The colors of the system's theme overlay (android.atl.ATLThemeOverlay): on Android, SystemUI's
  * ThemeOverlayController makes fabricated overlays of the android package for them, and the
@@ -160,8 +170,9 @@ static void style_value_from_bag(struct style_value *out, const struct ResolvedB
 	out->flags = bag->type_spec_flags;
 }
 
-/* AssetManager2::ResolveReference(): follow TYPE_REFERENCE entries, and treat ID 0 (which is not a
- * reference) as a no-op without calling GetResource/FindEntry with it */
+/* AssetManager2::ResolveReference(): follow TYPE_REFERENCE entries, treat ID 0 as a no-op (not a
+ * reference), and treat any other zero-package reference ID as not found without calling
+ * GetResource/FindEntry with it */
 static bool style_resolve_reference(struct AssetManager *am, struct style_value *v)
 {
 	if (v->type != TYPE_REFERENCE || v->data == 0)
@@ -170,6 +181,10 @@ static bool style_resolve_reference(struct AssetManager *am, struct style_value 
 	uint32_t resolve_resid = v->data;
 	uint32_t combined_flags = 0;
 	for (uint32_t i = 0;; i++) {
+		if (resource_id_has_zero_package(resolve_resid)) {
+			v->resid = resolve_resid;
+			return false;
+		}
 		struct Res_value value;
 		struct ResTable_config config;
 		uint32_t flags = 0;
@@ -193,9 +208,12 @@ static bool style_resolve_reference(struct AssetManager *am, struct style_value 
 	}
 }
 
-/* Theme::GetAttribute(): does not call FindEntry, so ID 0 probes stay silent */
+/* Theme::GetAttribute(): treat zero-package IDs as not found without calling libandroidfw; other IDs
+ * stay silent because Theme::GetAttribute only searches the theme's keys and does not call FindEntry */
 static bool theme_get_attribute(struct Theme *theme, uint32_t ident, struct style_value *out)
 {
+	if (resource_id_has_zero_package(ident))
+		return false;
 	struct Res_value value;
 	uint32_t flags = 0;
 	ApkAssetsCookie cookie = Theme_getAttribute(theme, ident, &value, &flags);
@@ -224,30 +242,32 @@ static bool theme_resolve_attribute_reference(struct AssetManager *am, struct Th
 	return true;
 }
 
-/* AttributeResolution.cpp GetStyleBag(): a style reference to @null (TYPE_REFERENCE with ID 0) is not a bag:
- * skip the GetBag(0) lookup and continue with the fallback style resource, keeping the theme flags */
+/* AttributeResolution.cpp GetStyleBag(): a style reference whose package byte is 0 (including @null,
+ * TYPE_REFERENCE with ID 0) is not a bag: skip the GetBag() lookup and continue with the fallback style
+ * resource, keeping the theme flags */
 static const struct ResolvedBag *get_style_bag(struct AssetManager *am, struct Theme *theme,
                                                uint32_t theme_attribute_resid, uint32_t fallback_resid,
                                                uint32_t *out_theme_flags)
 {
-	if (theme_attribute_resid != 0) {
+	if (!resource_id_has_zero_package(theme_attribute_resid)) {
 		struct style_value value;
 		if (theme_get_attribute(theme, theme_attribute_resid, &value)) {
 			*out_theme_flags |= value.flags;
-			if (value.type == TYPE_REFERENCE && value.data != 0) {
+			if (value.type == TYPE_REFERENCE && !resource_id_has_zero_package(value.data)) {
 				const struct ResolvedBag *bag = AssetManager_getBag(am, value.data);
 				if (bag)
 					return bag;
 			}
 		}
 	}
-	if (fallback_resid != 0)
+	if (!resource_id_has_zero_package(fallback_resid))
 		return AssetManager_getBag(am, fallback_resid);
 	return NULL;
 }
 
-/* AttributeResolution.cpp GetXmlStyleBag(): the layout's style attribute can be @null or resolve to it; skip
- * that zero-ID GetBag() lookup and leave the XML attributes themselves handled by the caller */
+/* AttributeResolution.cpp GetXmlStyleBag(): the layout's style attribute can be @null, another
+ * zero-package reference, or resolve to either; skip that GetBag() lookup and leave the XML attributes
+ * themselves handled by the caller */
 static const struct ResolvedBag *get_xml_style_bag(struct AssetManager *am, struct Theme *theme,
                                                    struct ResXMLParser *parser, uint32_t *out_theme_flags)
 {
@@ -262,13 +282,13 @@ static const struct ResolvedBag *get_xml_style_bag(struct AssetManager *am, stru
 		struct style_value result;
 		if (theme_get_attribute(theme, value.data, &result)) {
 			*out_theme_flags |= result.flags;
-			if (result.type == TYPE_REFERENCE && result.data != 0)
+			if (result.type == TYPE_REFERENCE && !resource_id_has_zero_package(result.data))
 				return AssetManager_getBag(am, result.data);
 		}
 		return NULL;
 	}
 	if (value.dataType == TYPE_REFERENCE) {
-		if (value.data == 0)
+		if (resource_id_has_zero_package(value.data))
 			return NULL;
 		return AssetManager_getBag(am, value.data);
 	}
@@ -286,17 +306,24 @@ static ssize_t xml_find_attribute(struct ResXMLParser *parser, uint32_t ident)
 	return -1;
 }
 
-static bool theme_attribute_is_null_reference(struct Theme *theme, uint32_t ident)
+/* Does this theme attribute resolve to a reference whose package byte is 0 (including @null, data 0)?
+ * ResolveBag()/GetBag() would pass that data to FindEntry; the safe helpers treat it as no bag instead. */
+static bool theme_attribute_references_zero_package(struct Theme *theme, uint32_t ident)
 {
 	struct style_value value;
-	return theme_get_attribute(theme, ident, &value) && value.type == TYPE_REFERENCE && value.data == 0;
+	return theme_get_attribute(theme, ident, &value) &&
+	       value.type == TYPE_REFERENCE && resource_id_has_zero_package(value.data);
 }
 
-/* Does libandroidfw's ApplyStyle() call GetBag(0) for these inputs? Only the default style theme attribute and
- * the layout's style attribute are passed to GetBag() from AttributeResolution.cpp */
-static bool apply_style_looks_up_zero(struct Theme *theme, struct ResXMLParser *parser, uint32_t def_style_attr)
+/* Would libandroidfw's ApplyStyle() call Theme::GetAttribute() or GetBag() with a zero-package resource
+ * ID for these inputs? Only the default style attribute/resource and the layout's style attribute reach
+ * those calls from AttributeResolution.cpp. */
+static bool apply_style_looks_up_zero_package(struct Theme *theme, struct ResXMLParser *parser,
+                                               uint32_t def_style_attr, uint32_t def_style_resid)
 {
-	if (def_style_attr != 0 && theme_attribute_is_null_reference(theme, def_style_attr))
+	if ((def_style_attr != 0 && resource_id_has_zero_package(def_style_attr)) ||
+	    theme_attribute_references_zero_package(theme, def_style_attr) ||
+	    (def_style_resid != 0 && resource_id_has_zero_package(def_style_resid)))
 		return true;
 	if (parser) {
 		ssize_t idx = ResXMLParser_indexOfStyle(parser);
@@ -304,10 +331,11 @@ static bool apply_style_looks_up_zero(struct Theme *theme, struct ResXMLParser *
 			struct Res_value value = {0};
 			ResXMLParser_getAttributeValue(parser, (size_t)idx, &value);
 			if (value.dataType == TYPE_REFERENCE) {
-				if (value.data == 0)
+				if (resource_id_has_zero_package(value.data))
 					return true;
 			} else if (value.dataType == TYPE_ATTRIBUTE) {
-				if (theme_attribute_is_null_reference(theme, value.data))
+				if (resource_id_has_zero_package(value.data) ||
+				    theme_attribute_references_zero_package(theme, value.data))
 					return true;
 			}
 		}
@@ -315,12 +343,15 @@ static bool apply_style_looks_up_zero(struct Theme *theme, struct ResXMLParser *
 	return false;
 }
 
-static bool resolve_attrs_looks_up_zero(struct Theme *theme, uint32_t def_style_attr)
+static bool resolve_attrs_looks_up_zero_package(struct Theme *theme, uint32_t def_style_attr,
+                                                 uint32_t def_style_resid)
 {
-	return def_style_attr != 0 && theme_attribute_is_null_reference(theme, def_style_attr);
+	return (def_style_attr != 0 && resource_id_has_zero_package(def_style_attr)) ||
+	       theme_attribute_references_zero_package(theme, def_style_attr) ||
+	       (def_style_resid != 0 && resource_id_has_zero_package(def_style_resid));
 }
 
-/* AttributeResolution.cpp ApplyStyle() with the null-reference guards above */
+/* AttributeResolution.cpp ApplyStyle() with the zero-package guards above */
 static void apply_style_safe(struct AssetManager *am, struct Theme *theme, struct ResXMLParser *parser,
                              uint32_t def_style_attr, uint32_t def_style_resid,
                              const uint32_t *attrs, size_t attrs_length,
@@ -399,7 +430,7 @@ static void apply_style_safe(struct AssetManager *am, struct Theme *theme, struc
 		out_indices[0] = (uint32_t)indices_idx;
 }
 
-/* AttributeResolution.cpp ResolveAttrs() with the same null-reference guard */
+/* AttributeResolution.cpp ResolveAttrs() with the same zero-package guards */
 static bool resolve_attrs_safe(struct AssetManager *am, struct Theme *theme,
                                uint32_t def_style_attr, uint32_t def_style_resid,
                                const uint32_t *src_values, size_t src_values_length,
@@ -613,7 +644,7 @@ JNIEXPORT void JNICALL Java_android_content_res_AssetManager_native_1setApkAsset
 
 JNIEXPORT jint JNICALL Java_android_content_res_AssetManager_loadResourceValue(JNIEnv *env, jobject this, jint ident, jshort density, jobject outValue, jboolean resolve)
 {
-	if (ident == 0)
+	if (resource_id_has_zero_package(ident))
 		return -1;
 	struct AssetManager *asset_manager = _PTR(_GET_LONG_FIELD(this, "mObject"));
 	AM_SCOPEDLOCK(asset_manager)
@@ -648,7 +679,7 @@ JNIEXPORT jint JNICALL Java_android_content_res_AssetManager_loadResourceValue(J
  * found or an entry cannot be resolved */
 JNIEXPORT jobjectArray JNICALL Java_android_content_res_AssetManager_getArrayStringResource(JNIEnv *env, jobject this, jint ident)
 {
-	if (ident == 0)
+	if (resource_id_has_zero_package(ident))
 		return NULL;
 	struct AssetManager *asset_manager = _PTR(_GET_LONG_FIELD(this, "mObject"));
 	AM_SCOPEDLOCK(asset_manager)
@@ -742,7 +773,7 @@ JNIEXPORT void JNICALL Java_android_content_res_AssetManager_deleteTheme(JNIEnv 
 
 JNIEXPORT void JNICALL Java_android_content_res_AssetManager_applyThemeStyle(JNIEnv *env, jobject this, jlong theme_ptr, jint styleRes, jboolean force)
 {
-	if (styleRes == 0)
+	if (resource_id_has_zero_package(styleRes))
 		return;
 	struct AssetManager *asset_manager = _PTR(_GET_LONG_FIELD(this, "mObject"));
 	AM_SCOPEDLOCK(asset_manager)
@@ -752,7 +783,7 @@ JNIEXPORT void JNICALL Java_android_content_res_AssetManager_applyThemeStyle(JNI
 
 JNIEXPORT jint JNICALL Java_android_content_res_AssetManager_loadThemeAttributeValue(JNIEnv *env, jobject this, jlong theme_ptr, jint ident, jobject outValue, jboolean resolve)
 {
-	if (ident == 0)
+	if (resource_id_has_zero_package(ident))
 		return -1;
 	struct AssetManager *asset_manager = _PTR(_GET_LONG_FIELD(this, "mObject"));
 	AM_SCOPEDLOCK(asset_manager)
@@ -840,7 +871,7 @@ JNIEXPORT jboolean JNICALL Java_android_content_res_AssetManager_resolveAttrs(JN
 	}
 
 	bool ret;
-	if (resolve_attrs_looks_up_zero(theme, def_style_attr))
+	if (resolve_attrs_looks_up_zero_package(theme, def_style_attr, def_style_res))
 		ret = resolve_attrs_safe(asset_manager, theme, def_style_attr, def_style_res,
 		                         (const uint32_t *)values, values_len,
 		                         (const uint32_t *)attrs, attrs_len,
@@ -896,7 +927,7 @@ JNIEXPORT void JNICALL Java_android_content_res_AssetManager_applyStyle(JNIEnv *
 
 	jint *attrs = (*env)->GetIntArrayElements(env, java_attrs, 0);
 
-	if (apply_style_looks_up_zero(theme, parser, def_style_attr))
+	if (apply_style_looks_up_zero_package(theme, parser, def_style_attr, def_style_res))
 		apply_style_safe(asset_manager, theme, parser, def_style_attr, def_style_res,
 		                 (const uint32_t *)attrs, attrs_len,
 		                 (uint32_t *)_PTR(out_values), (uint32_t *)_PTR(out_indices));
@@ -910,7 +941,7 @@ JNIEXPORT void JNICALL Java_android_content_res_AssetManager_applyStyle(JNIEnv *
 /* like AOSP's NativeGetResourceArraySize(): -1 if the bag cannot be found */
 JNIEXPORT jint JNICALL Java_android_content_res_AssetManager_getArraySize(JNIEnv *env, jobject this, jint ident)
 {
-	if (ident == 0)
+	if (resource_id_has_zero_package(ident))
 		return -1;
 	struct AssetManager *asset_manager = _PTR(_GET_LONG_FIELD(this, "mObject"));
 	AM_SCOPEDLOCK(asset_manager)
@@ -924,7 +955,7 @@ JNIEXPORT jint JNICALL Java_android_content_res_AssetManager_getArraySize(JNIEnv
  * IllegalArgumentException if the output array is too small */
 JNIEXPORT jint JNICALL Java_android_content_res_AssetManager_retrieveArray(JNIEnv *env, jobject this, jint ident, jintArray outArray)
 {
-	if (ident == 0)
+	if (resource_id_has_zero_package(ident))
 		return -1;
 	struct AssetManager *asset_manager = _PTR(_GET_LONG_FIELD(this, "mObject"));
 	AM_SCOPEDLOCK(asset_manager)
@@ -971,7 +1002,7 @@ JNIEXPORT jint JNICALL Java_android_content_res_AssetManager_retrieveArray(JNIEn
 
 JNIEXPORT jstring JNICALL Java_android_content_res_AssetManager_getResourceName(JNIEnv *env, jobject this, jint ident)
 {
-	if (ident == 0)
+	if (resource_id_has_zero_package(ident))
 		return NULL;
 	struct AssetManager *asset_manager = _PTR(_GET_LONG_FIELD(this, "mObject"));
 	AM_SCOPEDLOCK(asset_manager)
@@ -997,7 +1028,7 @@ JNIEXPORT jstring JNICALL Java_android_content_res_AssetManager_getResourceName(
 
 JNIEXPORT jstring JNICALL Java_android_content_res_AssetManager_getResourcePackageName(JNIEnv *env, jobject this, jint ident)
 {
-	if (ident == 0)
+	if (resource_id_has_zero_package(ident))
 		return NULL;
 	struct AssetManager *asset_manager = _PTR(_GET_LONG_FIELD(this, "mObject"));
 	AM_SCOPEDLOCK(asset_manager)
@@ -1008,7 +1039,7 @@ JNIEXPORT jstring JNICALL Java_android_content_res_AssetManager_getResourcePacka
 
 JNIEXPORT jstring JNICALL Java_android_content_res_AssetManager_getResourceTypeName(JNIEnv *env, jobject this, jint ident)
 {
-	if (ident == 0)
+	if (resource_id_has_zero_package(ident))
 		return NULL;
 	struct AssetManager *asset_manager = _PTR(_GET_LONG_FIELD(this, "mObject"));
 	AM_SCOPEDLOCK(asset_manager)
@@ -1027,7 +1058,7 @@ JNIEXPORT jstring JNICALL Java_android_content_res_AssetManager_getResourceTypeN
 
 JNIEXPORT jstring JNICALL Java_android_content_res_AssetManager_getResourceEntryName(JNIEnv *env, jobject this, jint ident)
 {
-	if (ident == 0)
+	if (resource_id_has_zero_package(ident))
 		return NULL;
 	struct AssetManager *asset_manager = _PTR(_GET_LONG_FIELD(this, "mObject"));
 	AM_SCOPEDLOCK(asset_manager)
@@ -1046,7 +1077,7 @@ JNIEXPORT jstring JNICALL Java_android_content_res_AssetManager_getResourceEntry
 
 JNIEXPORT jint JNICALL Java_android_content_res_AssetManager_loadResourceBagValue(JNIEnv *env, jobject this, jint ident, jint bagEntryId, jobject outValue, jboolean resolve)
 {
-	if (ident == 0)
+	if (resource_id_has_zero_package(ident))
 		return -1;
 	struct AssetManager *asset_manager = _PTR(_GET_LONG_FIELD(this, "mObject"));
 	AM_SCOPEDLOCK(asset_manager)

@@ -24,12 +24,12 @@ static GDBusProxy *get_sensor_proxy(void)
 		return sensor_proxy;
 	sensor_proxy_tried = TRUE;
 	GError *error = NULL;
-	/* the property changes are signals of the main loop, whichever thread asked first */
-	g_main_context_push_thread_default(g_main_context_default());
+	/* with no thread-default context set, GDBus creates the proxy and delivers its property-change
+	 * signals in the global default context (run by the GTK main loop). Pushing the default context
+	 * here is unnecessary and fails with a critical whenever another thread (the main loop) owns it. */
 	sensor_proxy = g_dbus_proxy_new_for_bus_sync(G_BUS_TYPE_SYSTEM, G_DBUS_PROXY_FLAGS_DO_NOT_AUTO_START, NULL,
 	                                             "net.hadess.SensorProxy", "/net/hadess/SensorProxy", "net.hadess.SensorProxy",
 	                                             NULL, &error);
-	g_main_context_pop_thread_default(g_main_context_default());
 	if (!sensor_proxy) {
 		g_error_free(error);
 		return NULL;
