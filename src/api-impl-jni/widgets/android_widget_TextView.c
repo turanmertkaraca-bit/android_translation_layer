@@ -19,6 +19,16 @@ static GtkLabel *box_get_label(JNIEnv *env, GtkWidget *box)
 	return GTK_IS_LABEL(label) ? GTK_LABEL(label) : NULL;
 }
 
+/* gtk_label_set_attributes() always replaces the list, clears the label's layout and queues a resize, even for
+ * the same attributes; only set a list that actually differs from the label's current one */
+static void apply_label_attributes(GtkLabel *label, PangoAttrList *attrs)
+{
+	PangoAttrList *old_attrs = gtk_label_get_attributes(label);
+	if (old_attrs == attrs || (old_attrs && pango_attr_list_equal(old_attrs, attrs)))
+		return;
+	gtk_label_set_attributes(label, attrs);
+}
+
 /* links in the markup stand for the ClickableSpans of the text, the TextView handles them */
 static gboolean on_activate_link(GtkLabel *label, const char *uri, gpointer user_data)
 {
@@ -72,20 +82,21 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setText(JNIEnv *env,
 JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setTextColor(JNIEnv *env, jobject this, jint color)
 {
 	GtkWidget *widget = GTK_WIDGET(_PTR(_GET_LONG_FIELD(this, "widget")));
+	GtkCssProvider *old_provider = g_object_get_data(G_OBJECT(widget), "color_style_provider");
+	if (old_provider && GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "text_color")) == color)
+		return;
 
 	char *css_string = g_markup_printf_escaped("* { color: #%06x%02x; }", color & 0xFFFFFF, (color >> 24) & 0xFF);
 	GtkCssProvider *css_provider = atl_get_css_provider(css_string);
 	g_free(css_string);
-	GtkCssProvider *old_provider = g_object_get_data(G_OBJECT(widget), "color_style_provider");
-	if (old_provider == css_provider)
-		return;
-
-	GtkStyleContext *style_context = gtk_widget_get_style_context(widget);
-	if (old_provider)
-		gtk_style_context_remove_provider(style_context, GTK_STYLE_PROVIDER(old_provider));
-
-	gtk_style_context_add_provider(style_context, GTK_STYLE_PROVIDER(css_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-	g_object_set_data(G_OBJECT(widget), "color_style_provider", css_provider);
+	if (old_provider != css_provider) {
+		GtkStyleContext *style_context = gtk_widget_get_style_context(widget);
+		if (old_provider)
+			gtk_style_context_remove_provider(style_context, GTK_STYLE_PROVIDER(old_provider));
+		gtk_style_context_add_provider(style_context, GTK_STYLE_PROVIDER(css_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+		g_object_set_data(G_OBJECT(widget), "color_style_provider", css_provider);
+	}
+	g_object_set_data(G_OBJECT(widget), "text_color", GINT_TO_POINTER(color));
 }
 
 /* family, weight and slant of the typeface as per-widget CSS, which also reaches the
@@ -94,41 +105,64 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setTypeface(JNIEnv *
 {
 	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
 	GtkCssProvider *old_provider = g_object_get_data(G_OBJECT(widget), "typeface_style_provider");
-	GtkStyleContext *style_context = NULL;
 	if (!typeface) {
 		if (!old_provider)
 			return;
-		style_context = gtk_widget_get_style_context(widget);
+		GtkStyleContext *style_context = gtk_widget_get_style_context(widget);
 		gtk_style_context_remove_provider(style_context, GTK_STYLE_PROVIDER(old_provider));
 		g_object_set_data(G_OBJECT(widget), "typeface_style_provider", NULL);
+		g_object_set_data_full(G_OBJECT(widget), "typeface_family", NULL, g_free);
+		g_object_set_data(G_OBJECT(widget), "typeface_weight", NULL);
+		g_object_set_data(G_OBJECT(widget), "typeface_italic", NULL);
 		return;
 	}
 
+	int weight = _GET_INT_FIELD(typeface, "weight");
+	gboolean italic = _GET_BOOL_FIELD(typeface, "italic");
 	jstring family = _GET_OBJ_FIELD(typeface, "family", "Ljava/lang/String;");
 	const char *family_str = family ? (*env)->GetStringUTFChars(env, family, NULL) : NULL;
+	const char *cached_family = g_object_get_data(G_OBJECT(widget), "typeface_family");
+	if (old_provider
+	    && weight == GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "typeface_weight"))
+	    && (italic ? 1 : 0) == GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "typeface_italic"))
+	    && g_strcmp0(family_str, cached_family) == 0) {
+		if (family_str)
+			(*env)->ReleaseStringUTFChars(env, family, family_str);
+		if (family)
+			(*env)->DeleteLocalRef(env, family);
+		return;
+	}
+
 	char *family_css = family_str ? g_markup_printf_escaped("font-family: \"%s\";", family_str) : g_strdup("");
+	char *cached_family_copy = family_str ? g_strdup(family_str) : NULL;
 	if (family_str)
 		(*env)->ReleaseStringUTFChars(env, family, family_str);
+	if (family)
+		(*env)->DeleteLocalRef(env, family);
 
 	char *css_string = g_strdup_printf("* { %s font-weight: %d; font-style: %s; }", family_css,
-	                                   _GET_INT_FIELD(typeface, "weight"), _GET_BOOL_FIELD(typeface, "italic") ? "italic" : "normal");
+	                                   weight, italic ? "italic" : "normal");
 	GtkCssProvider *css_provider = atl_get_css_provider(css_string);
 	g_free(css_string);
 	g_free(family_css);
-	if (old_provider == css_provider)
-		return;
-
-	style_context = gtk_widget_get_style_context(widget);
-	if (old_provider)
-		gtk_style_context_remove_provider(style_context, GTK_STYLE_PROVIDER(old_provider));
-	gtk_style_context_add_provider(style_context, GTK_STYLE_PROVIDER(css_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-	g_object_set_data(G_OBJECT(widget), "typeface_style_provider", css_provider);
+	if (old_provider != css_provider) {
+		GtkStyleContext *style_context = gtk_widget_get_style_context(widget);
+		if (old_provider)
+			gtk_style_context_remove_provider(style_context, GTK_STYLE_PROVIDER(old_provider));
+		gtk_style_context_add_provider(style_context, GTK_STYLE_PROVIDER(css_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+		g_object_set_data(G_OBJECT(widget), "typeface_style_provider", css_provider);
+	}
+	g_object_set_data_full(G_OBJECT(widget), "typeface_family", cached_family_copy, g_free);
+	g_object_set_data(G_OBJECT(widget), "typeface_weight", GINT_TO_POINTER(weight));
+	g_object_set_data(G_OBJECT(widget), "typeface_italic", GINT_TO_POINTER(italic ? 1 : 0));
 }
 #pragma GCC diagnostic pop
 
 JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setTextSize(JNIEnv *env, jobject this, jfloat size)
 {
 	GtkLabel *label = box_get_label(env, _PTR(_GET_LONG_FIELD(this, "widget")));
+	if (!label)
+		return;
 	PangoAttrList *attrs;
 
 	PangoAttrList *old_attrs = gtk_label_get_attributes(label);
@@ -139,7 +173,7 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setTextSize(JNIEnv *
 
 	PangoAttribute *size_attr = pango_attr_size_new_absolute(size * PANGO_SCALE);
 	pango_attr_list_change(attrs, size_attr);
-	gtk_label_set_attributes(label, attrs);
+	apply_label_attributes(label, attrs);
 
 	pango_attr_list_unref(attrs);
 }
@@ -158,7 +192,7 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setPaintFlags(JNIEnv
 	PangoAttrList *attrs = old_attrs ? pango_attr_list_copy(old_attrs) : pango_attr_list_new();
 	pango_attr_list_change(attrs, pango_attr_underline_new((flags & 0x08) ? PANGO_UNDERLINE_SINGLE : PANGO_UNDERLINE_NONE));
 	pango_attr_list_change(attrs, pango_attr_strikethrough_new((flags & 0x10) != 0));
-	gtk_label_set_attributes(label, attrs);
+	apply_label_attributes(label, attrs);
 	pango_attr_list_unref(attrs);
 }
 
@@ -257,7 +291,7 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setLetterSpacing(JNI
 	PangoAttrList *old_attrs = gtk_label_get_attributes(label);
 	PangoAttrList *attrs = old_attrs ? pango_attr_list_copy(old_attrs) : pango_attr_list_new();
 	pango_attr_list_change(attrs, pango_attr_letter_spacing_new(spacing * PANGO_SCALE));
-	gtk_label_set_attributes(label, attrs);
+	apply_label_attributes(label, attrs);
 	pango_attr_list_unref(attrs);
 }
 
@@ -283,6 +317,34 @@ JNIEXPORT jint JNICALL Java_android_widget_TextView_native_1getBaseline(JNIEnv *
 	return baseline + MAX(height - natural, 0) * gtk_label_get_yalign(label);
 }
 
+/* the text size and letter spacing of the label's previous attributes: the markup replaces the attribute list
+ * (and carries its own spans separately), but the span sizes of the markup are relative to the text size */
+static void copy_preserved_attributes(PangoAttrList *old_attrs, PangoAttrList *new_attrs)
+{
+	if (!old_attrs)
+		return;
+	PangoAttrIterator *iter = pango_attr_list_get_iterator(old_attrs);
+	if (!iter)
+		return;
+	PangoAttribute *last_abs_size = NULL, *last_size = NULL, *last_spacing = NULL;
+	do {
+		PangoAttribute *attr;
+		if ((attr = pango_attr_iterator_get(iter, PANGO_ATTR_ABSOLUTE_SIZE)) && attr != last_abs_size) {
+			pango_attr_list_insert(new_attrs, pango_attribute_copy(attr));
+			last_abs_size = attr;
+		}
+		if ((attr = pango_attr_iterator_get(iter, PANGO_ATTR_SIZE)) && attr != last_size) {
+			pango_attr_list_insert(new_attrs, pango_attribute_copy(attr));
+			last_size = attr;
+		}
+		if ((attr = pango_attr_iterator_get(iter, PANGO_ATTR_LETTER_SPACING)) && attr != last_spacing) {
+			pango_attr_list_insert(new_attrs, pango_attribute_copy(attr));
+			last_spacing = attr;
+		}
+	} while (pango_attr_iterator_next(iter));
+	pango_attr_iterator_destroy(iter);
+}
+
 /* the markup, with the placeholders of its ReplacementSpans: places is (UTF-16 index of the placeholder character in
  * the text of the markup, width, height, y relative to the baseline) per span, in pixels. Pango leaves a gap of that
  * size (PangoAttrShape); GtkLabel does not draw a shape, the TextView has the span draw there (native_getPlaceholderPosition) */
@@ -295,22 +357,12 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setMarkup(JNIEnv *en
 	gtk_label_set_markup(label, markup ?: "");
 	g_free(markup);
 
+	PangoAttrList *old_attrs = gtk_label_get_attributes(label);
 	PangoAttrList *pango_attrs = pango_attr_list_new();
 	pango_attr_list_insert(pango_attrs, pango_attr_font_features_new("tnum"));
 	/* the list replaces the one of the label, which carries the size of the text (native_setTextSize);
 	 * the size spans of the markup are percentages of it. Without it every styled text had the default size. */
-	PangoAttrList *old_attrs = gtk_label_get_attributes(label);
-	if (old_attrs) {
-		GSList *old = pango_attr_list_get_attributes(old_attrs);
-		for (GSList *l = old; l; l = l->next) {
-			PangoAttribute *attr = l->data;
-			if (attr->klass->type == PANGO_ATTR_ABSOLUTE_SIZE || attr->klass->type == PANGO_ATTR_SIZE || attr->klass->type == PANGO_ATTR_LETTER_SPACING)
-				pango_attr_list_insert(pango_attrs, attr);
-			else
-				pango_attribute_destroy(attr);
-		}
-		g_slist_free(old);
-	}
+	copy_preserved_attributes(old_attrs, pango_attrs);
 	jsize count = places_array ? (*env)->GetArrayLength(env, places_array) / 4 : 0;
 	GArray *bytes = g_array_new(FALSE, FALSE, sizeof(guint));
 	if (count > 0) {
@@ -337,7 +389,7 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setMarkup(JNIEnv *en
 		(*env)->ReleaseIntArrayElements(env, places_array, places, JNI_ABORT);
 	}
 	g_object_set_data_full(G_OBJECT(label), "atl-image-bytes", bytes, (GDestroyNotify)g_array_unref);
-	gtk_label_set_attributes(label, pango_attrs);
+	apply_label_attributes(label, pango_attrs);
 	pango_attr_list_unref(pango_attrs);
 }
 

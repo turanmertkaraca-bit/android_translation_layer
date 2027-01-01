@@ -64,6 +64,7 @@ public class Button extends TextView {
 		/* AOSP TextView.setText(): a null text is the empty text (icon-only buttons set null) */
 		String label = text == null ? "" : text.toString();
 		this.label = label;
+		invalidateFontPadding();
 		gtk(() -> native_setText(widget, label));
 	}
 

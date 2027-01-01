@@ -89,6 +89,8 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
 	private TextPaint paint = new TextPaint();
 	private Typeface typeface;
 	private boolean include_padding = true; // AOSP's default
+	/* the font padding depends on the font of the text: recompute it at the next measure after a change */
+	private boolean mFontPaddingDirty = true;
 	private int break_strategy = 0 /*BREAK_STRATEGY_SIMPLE*/;
 	private int hyphenation_frequency = 0 /*HYPHENATION_FREQUENCY_NONE*/;
 	private int gravity = Gravity.TOP | Gravity.START;
@@ -353,6 +355,7 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
 	}
 
 	private void updateNativeText() {
+		invalidateFontPadding();
 		if (mParagraphSelection != null)
 			mParagraphSelection.onTextChanged();
 		/* (Button and EditText have widgets of their own, not the label) */
@@ -780,18 +783,24 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
 	private float mLastNativeTextSize = Float.NaN;
 
 	/* AOSP skips this when the paint already has the size; the first call is always passed on because the
-	 * label's size is independent of the paint's initial one */
-	protected void applyNativeTextSize(float size) {
+	 * label's size is independent of the paint's initial one. The check is here rather than in
+	 * applyNativeTextSize() so the native widgets (Button, EditText) skip unchanged sizes as well. */
+	private void updateNativeTextSize(float size) {
 		if (size == mLastNativeTextSize)
 			return;
 		mLastNativeTextSize = size;
+		invalidateFontPadding();
+		applyNativeTextSize(size);
+	}
+
+	protected void applyNativeTextSize(float size) {
 		gtk(() -> native_setTextSize(size));
 	}
 
 	private void setRawTextSize(float size, boolean shouldRequestLayout) {
 		boolean changed = size != getPaint().getTextSize();
 		getPaint().setTextSize(size);
-		applyNativeTextSize(size);
+		updateNativeTextSize(size);
 		if (getPaint().getLetterSpacing() != 0)
 			applyNativeLetterSpacing(); // in pixels, so it follows the size
 
@@ -873,6 +882,7 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
 			return;
 		typeface = tf;
 		paint.setTypeface(tf);
+		invalidateFontPadding();
 		gtk(() -> native_setTypeface(widget, tf));
 	}
 	/* AOSP keeps the spacing for its layouts and getLineHeight(); the GtkLabel does not space its lines by it */
@@ -1813,17 +1823,27 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
 
 	public void setIncludeFontPadding(boolean includePadding) {
 		include_padding = includePadding;
+		invalidateFontPadding();
 		requestLayout();
 	}
 
-	/* the font padding depends on the font, which may have changed since the last measure */
+	/* native_setFontPadding() computes the font's top/bottom margins (a Pango layout line and HarfBuzz font
+	 * extents); the margins only change with include_padding, the text's font, the typeface or the text size */
+	final void invalidateFontPadding() {
+		mFontPaddingDirty = true;
+	}
+
 	@Override
 	protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
 		if (mParagraphText) {
 			measureParagraphs(widthMeasureSpec, heightMeasureSpec);
 			return;
 		}
-		gtk(() -> native_setFontPadding(widget, include_padding));
+		if (mFontPaddingDirty) {
+			mFontPaddingDirty = false;
+			final boolean include = include_padding;
+			gtk(() -> native_setFontPadding(widget, include));
+		}
 		super.onMeasure(widthMeasureSpec, heightMeasureSpec);
 		/* AOSP TextView.onMeasure(): unless the width is exact, it is limited by maxWidth/maxEms and minWidth/minEms
 		 * (setWidth(), android:width ...); the height then follows from the text in that width */
@@ -1977,8 +1997,14 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
 		}
 	}
 
+	private float mLastNativeLetterSpacing = Float.NaN;
+
 	private void applyNativeLetterSpacing() {
-		gtk(() -> native_setLetterSpacing(widget, getPaint().getLetterSpacing() * getTextSize()));
+		final float spacing = getPaint().getLetterSpacing() * getTextSize();
+		if (spacing == mLastNativeLetterSpacing)
+			return;
+		mLastNativeLetterSpacing = spacing;
+		gtk(() -> native_setLetterSpacing(widget, spacing));
 	}
 	private native void native_setLetterSpacing(long widget, float spacing);
 

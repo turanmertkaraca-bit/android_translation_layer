@@ -99,6 +99,7 @@ public class EditText extends TextView {
 			text = "";
 		mEditable = getEditableFactory().newEditable(text);
 		String gtkText = mEditable.toString();
+		invalidateFontPadding();
 		gtk(() -> {
 			programmatic_text = true;
 			native_setText(widget, gtkText);

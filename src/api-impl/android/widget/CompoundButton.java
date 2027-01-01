@@ -184,6 +184,7 @@ public abstract class CompoundButton extends Button implements Checkable {
 	@Override
 	public void setText(CharSequence text) {
 		mText = text == null ? "" : text;
+		invalidateFontPadding();
 		gtk(() -> native_setText(widget, mText.toString()));
 	}
 
