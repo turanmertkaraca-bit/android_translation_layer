@@ -1,6 +1,7 @@
 package android.atl;
 
 import android.annotation.NonNull;
+import android.annotation.Nullable;
 import android.app.Activity;
 import android.app.AppComponentFactory;
 import android.app.Application;
@@ -265,7 +266,7 @@ public final class ATLLoadedApp {
 		try {
 			return primary_application = loadFromPath(
 				   pathsIndex == -1 ? classLoaderPath : classLoaderPath.substring(0, pathsIndex),
-				   nativePath, classLoaderPath, true);
+				   nativePath, classLoaderPath, true, null);
 		} catch (IOException e) {
 			// Failing to get the primary application should always be an error
 			throw new Error("Failed to parse primary application", e);
@@ -299,10 +300,19 @@ public final class ATLLoadedApp {
 
 	@NonNull
 	public static ATLLoadedApp loadFromPath(String mainApk, String nativePath, String classLoaderPath) throws IOException {
-		return loadFromPath(mainApk, nativePath, classLoaderPath, false);
+		return loadFromPath(mainApk, nativePath, classLoaderPath, false, null);
 	}
 
-	private static ATLLoadedApp loadFromPath(String mainApk, String nativePath, String classLoaderPath, boolean primary) throws IOException {
+	/* a package already parsed for a package manager query (ATLLoadedAppManager.loadPackage()): reuse its
+	 * manifest metadata and certificates instead of parsing and certifying the APK a second time; the app
+	 * still gets its own Resources, ClassLoader and split parsing */
+	static ATLLoadedApp loadFromPath(String mainApk, String nativePath, String classLoaderPath,
+	                                 @Nullable PackageParser.Package cachedPkg) throws IOException {
+		return loadFromPath(mainApk, nativePath, classLoaderPath, false, cachedPkg);
+	}
+
+	private static ATLLoadedApp loadFromPath(String mainApk, String nativePath, String classLoaderPath,
+	                                         boolean primary, @Nullable PackageParser.Package cachedPkg) throws IOException {
 		final String[] apkPaths = classLoaderPath.split(File.pathSeparator);
 		String ghaxPath = "";
 		if (ATLToggles.ATL_GHAX) {
@@ -318,17 +328,19 @@ public final class ATLLoadedApp {
 		PackageParser packageParser = new PackageParser(mainApk);
 		Resources resources = new Resources(classLoader, assetManager, new DisplayMetrics(), Context.sys_config);
 		String[] outError = new String[1];
-		PackageParser.Package pkg;
-		try {
-			pkg = packageParser.parsePackage(resources,
-			                                 assetManager.openXmlResourceParser(1, "AndroidManifest.xml"), 0, outError);
-		} catch (XmlPullParserException e) {
-			throw new IOException(outError[0], e);
+		PackageParser.Package pkg = cachedPkg;
+		if (pkg == null) {
+			try {
+				pkg = packageParser.parsePackage(resources,
+				                                 assetManager.openXmlResourceParser(1, "AndroidManifest.xml"), 0, outError);
+			} catch (XmlPullParserException e) {
+				throw new IOException(outError[0], e);
+			}
+			if (packageParser.getParseError() != PackageManager.INSTALL_SUCCEEDED) {
+				throw new IOException(outError[0]);
+			}
+			packageParser.collectCertificates(pkg, 0);
 		}
-		if (packageParser.getParseError() != PackageManager.INSTALL_SUCCEEDED) {
-			throw new IOException(outError[0]);
-		}
-		packageParser.collectCertificates(pkg, 0);
 		// Support for MicroG and other custom GMS implementations.
 		if (play_services.contains(pkg.packageName)) {
 			ATLSigHelper.addGMSSignatures(pkg);

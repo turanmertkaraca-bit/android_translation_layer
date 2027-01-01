@@ -2140,23 +2140,30 @@ public class PackageManager {
 	    throws NameNotFoundException {
 		// AOSP asks the permission registry of all packages; ATL knows the app, the framework
 		// (framework-res's manifest) and Play Services, which it always makes visible
-		ArrayList<PackageParser.Package> pkgs = new ArrayList<>();
-		pkgs.add(ATLLoadedApp.getPrimaryApplication().pkg);
-		pkgs.add(ATLLoadedApp.getSystemApplication().pkg);
+		PermissionInfo info = findPermissionInfo(ATLLoadedApp.getPrimaryApplication().pkg, name, flags);
+		if (info != null)
+			return info;
+		info = findPermissionInfo(ATLLoadedApp.getSystemApplication().pkg, name, flags);
+		if (info != null)
+			return info;
 		for (String packageName : ATLLoadedApp.play_services) {
 			PackageParser.Package pkg = ATLLoadedAppManager.getPackageFromPackageName(packageName);
-			if (pkg != null) {
-				pkgs.add(pkg);
-			}
-		}
-		for (PackageParser.Package pkg : pkgs) {
-			for (PackageParser.Permission permission : pkg.permissions) {
-				if (name.equals(permission.info.name)) {
-					return PackageParser.generatePermissionInfo(permission, flags);
-				}
-			}
+			if (pkg == null)
+				continue;
+			info = findPermissionInfo(pkg, name, flags);
+			if (info != null)
+				return info;
 		}
 		throw new NameNotFoundException(name);
+	}
+
+	private static PermissionInfo findPermissionInfo(PackageParser.Package pkg, String name, int flags) {
+		for (PackageParser.Permission permission : pkg.permissions) {
+			if (name.equals(permission.info.name)) {
+				return PackageParser.generatePermissionInfo(permission, flags);
+			}
+		}
+		return null;
 	}
 
 	/**
@@ -2848,14 +2855,15 @@ public class PackageManager {
 	 */
 	public String[] getPackagesForUid(int uid) {
 		// ATL runs the app and Play Services in one process under one uid (Binder.getCallingUid());
-		// like packages sharing a uid on AOSP, all of them belong to it
+		// like packages sharing a uid on AOSP, all of them belong to it. The installed state answers without
+		// parsing Play Services manifests: their metadata is loaded lazily when a query needs it.
 		PackageParser.Package primary = ATLLoadedApp.getPrimaryApplication().pkg;
 		if (uid != primary.applicationInfo.uid)
 			return null;
 		ArrayList<String> packages = new ArrayList<>();
 		packages.add(primary.packageName);
 		for (String packageName : ATLLoadedApp.play_services) {
-			if (!packageName.equals(primary.packageName) && ATLLoadedAppManager.getPackageFromPackageName(packageName) != null)
+			if (!packageName.equals(primary.packageName) && ATLLoadedAppManager.isInstalled(packageName))
 				packages.add(packageName);
 		}
 		return packages.toArray(new String[0]);

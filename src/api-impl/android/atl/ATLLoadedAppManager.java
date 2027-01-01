@@ -37,8 +37,10 @@ public final class ATLLoadedAppManager {
 	/* adds a dir with bionic-linked libraries of a package loaded into the process to the linker's path */
 	private static native void native_addLibrarySearchPath(String dir);
 
+	/* the package without parsing an APK: the primary, the framework, a loaded app or a package already parsed for
+	 * a package manager query; null if it has not been loaded or parsed yet */
 	@Nullable
-	public static PackageParser.Package getPackageFromPackageName(String packageName) {
+	public static PackageParser.Package peekPackageFromPackageName(String packageName) {
 		ATLLoadedApp app = ATLLoadedApp.getPrimaryApplication();
 		if (app.pkg.packageName.equals(packageName)) {
 			return app.pkg;
@@ -46,11 +48,18 @@ public final class ATLLoadedAppManager {
 		if ("android".equals(packageName) || "atl".equals(packageName)) {
 			return ATLLoadedApp.getSystemApplication().pkg;
 		}
-		app = loaded_apps.get(packageName);
-		if (app != null) {
-			return app.pkg;
+		synchronized (load_lock) {
+			app = loaded_apps.get(packageName);
+			if (app != null) {
+				return app.pkg;
+			}
+			return loaded_packages.get(packageName);
 		}
-		PackageParser.Package pkg = loaded_packages.get(packageName);
+	}
+
+	@Nullable
+	public static PackageParser.Package getPackageFromPackageName(String packageName) {
+		PackageParser.Package pkg = peekPackageFromPackageName(packageName);
 		if (pkg != null) {
 			return pkg;
 		}
@@ -245,8 +254,11 @@ public final class ATLLoadedAppManager {
 			}
 			String apk_path = installed_apk_location.getPath();
 			String lib_path = installed_lib_location.isDirectory() ? installed_lib_location.getPath() : null;
+			/* if a package manager query already parsed the manifest (and collected its certificates), load the
+			 * application from that Package instead of parsing and certifying the APK again */
+			PackageParser.Package cachedPkg = loaded_packages.get(packageName);
 			try {
-				app = ATLLoadedApp.loadFromPath(apk_path, lib_path, apk_path);
+				app = ATLLoadedApp.loadFromPath(apk_path, lib_path, apk_path, cachedPkg);
 				setInstalledPaths(app.pkg);
 				app.pkg.applicationInfo.nativeLibraryDir = lib_path;
 				/* like the linker namespace AOSP creates for the class loader (LoadedApk), so that
@@ -260,6 +272,10 @@ public final class ATLLoadedAppManager {
 				loaded_packages.put(packageName, app.pkg);
 				loaded_apps.put(packageName, app);
 			} catch (IOException e) {
+				if (cachedPkg != null) {
+					// loadFromPath may have added split fields/components before failing
+					loaded_packages.remove(packageName);
+				}
 				Slog.e(TAG, "Failed to load " + packageName, e);
 				return null;
 			}
@@ -429,18 +445,43 @@ public final class ATLLoadedAppManager {
 	@Nullable
 	public static PackageParser.Provider findForeignProvider(String authority) {
 		String primaryPackageName = ATLLoadedApp.getPrimaryApplication().pkg.packageName;
+		/* look in packages already parsed or loaded first, without parsing any APK */
 		for (String packageName : always_visible_packages) {
 			if (packageName.equals(primaryPackageName)) {
+				continue;
+			}
+			PackageParser.Package pkg = peekPackageFromPackageName(packageName);
+			if (pkg == null) {
+				continue;
+			}
+			PackageParser.Provider provider = findProviderByAuthority(pkg, authority);
+			if (provider != null) {
+				return provider;
+			}
+		}
+		/* then parse installed packages not parsed yet, until one has the provider */
+		for (String packageName : always_visible_packages) {
+			if (packageName.equals(primaryPackageName) || peekPackageFromPackageName(packageName) != null
+			    || !isInstalled(packageName)) {
 				continue;
 			}
 			PackageParser.Package pkg = getPackageFromPackageName(packageName);
 			if (pkg == null) {
 				continue;
 			}
-			for (PackageParser.Provider provider : pkg.providers) {
-				if (provider.info.exported && authority.equals(provider.info.authority)) {
-					return provider;
-				}
+			PackageParser.Provider provider = findProviderByAuthority(pkg, authority);
+			if (provider != null) {
+				return provider;
+			}
+		}
+		return null;
+	}
+
+	@Nullable
+	private static PackageParser.Provider findProviderByAuthority(PackageParser.Package pkg, String authority) {
+		for (PackageParser.Provider provider : pkg.providers) {
+			if (provider.info.exported && authority.equals(provider.info.authority)) {
+				return provider;
 			}
 		}
 		return null;
