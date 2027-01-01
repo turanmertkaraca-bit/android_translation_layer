@@ -138,7 +138,7 @@ public class JobScheduler {
 					} else {
 						result = engine(cls.asSubclass(android.app.Service.class), job).onStartJob(params);
 					}
-					Slog.i(TAG, "onStartJob() returned " + result);
+					Slog.d(TAG, "onStartJob() returned " + result);
 				} catch (ReflectiveOperationException e) {
 					e.printStackTrace();
 				}
@@ -211,7 +211,7 @@ public class JobScheduler {
 				job.running = true;
 				started(job, params);
 				boolean result = jobService(cls).onStartJob(params);
-				Slog.i(TAG, "onStartJob() returned " + result);
+				Slog.d(TAG, "onStartJob() returned " + result);
 			} catch (ReflectiveOperationException e) {
 				e.printStackTrace();
 			}
@@ -219,7 +219,7 @@ public class JobScheduler {
 	}
 
 	public int schedule(JobInfo job) {
-		Slog.i(TAG, "JobScheduler.schedule() called with job: " + job);
+		Slog.d(TAG, "JobScheduler.schedule() called with job: " + job);
 		synchronized (JobScheduler.class) {
 			if (pendingJobs.containsKey(job.getId()))
 				return 1; //RESULT_SUCCESS

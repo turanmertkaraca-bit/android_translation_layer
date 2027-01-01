@@ -159,7 +159,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
 				if (!activity.info.enabled)
 					continue;
 				for (PackageParser.IntentInfo filter : activity.intents) {
-					Slog.i(TAG, filter.toString());
+					Slog.d(TAG, filter.toString());
 					int score;
 					if (uri == null)
 						score = filter.hasCategory("android.intent.category.LAUNCHER") && filter.hasAction("android.intent.action.MAIN") ? 1 : 0;
@@ -363,7 +363,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
 	}
 
 	protected void onCreate(Bundle savedInstanceState) {
-		Slog.i(TAG, "- onCreate - yay!");
+		Slog.d(TAG, "- onCreate - yay!");
 
 		if (mLastNonConfigurationInstances != null) {
 			mFragments.restoreLoaderNonConfig(mLastNonConfigurationInstances.loaders);
@@ -387,7 +387,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
 	}
 
 	protected void onPostCreate(Bundle savedInstanceState) {
-		Slog.i(TAG, "- onPostCreate - yay!");
+		Slog.d(TAG, "- onPostCreate - yay!");
 		/* AOSP Activity.onPostCreate(): from now on a changed title reaches the window */
 		mTitleReady = true;
 		onTitleChanged(getTitle(), getTitleColor());
@@ -395,7 +395,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
 	}
 
 	protected void onStart() {
-		Slog.i(TAG, "- onStart - yay!");
+		Slog.d(TAG, "- onStart - yay!");
 		window.setTitle(title);
 		if (!mMultiWindowKnown) {
 			mIsInMultiWindowMode = native_isInMultiWindowMode();
@@ -409,14 +409,14 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
 	}
 
 	protected void onRestart() {
-		Slog.i(TAG, "- onRestart - yay!");
+		Slog.d(TAG, "- onRestart - yay!");
 
 		return;
 	}
 
 	protected void onResume() {
 		android.atl.ATLViewDump.resumed(this); // debugging aid (atl-doctor)
-		Slog.i(TAG, "- onResume - yay!");
+		Slog.d(TAG, "- onResume - yay!");
 
 		dispatchActivityResumed();
 
@@ -425,14 +425,14 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
 	}
 
 	protected void onPostResume() {
-		Slog.i(TAG, "- onPostResume - yay!");
+		Slog.d(TAG, "- onPostResume - yay!");
 		final Window win = getWindow();
 		if (win != null)
 			win.makeActive();
 	}
 
 	protected void onPause() {
-		Slog.i(TAG, "- onPause - yay!");
+		Slog.d(TAG, "- onPause - yay!");
 
 		dispatchActivityPaused();
 
@@ -441,7 +441,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
 	}
 
 	protected void onStop() {
-		Slog.i(TAG, "- onStop - yay!");
+		Slog.d(TAG, "- onStop - yay!");
 
 		dispatchActivityStopped();
 
@@ -449,7 +449,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
 	}
 
 	protected void onDestroy() {
-		Slog.i(TAG, "- onDestroy - yay!");
+		Slog.d(TAG, "- onDestroy - yay!");
 
 		dispatchActivityDestroyed();
 
@@ -458,7 +458,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
 	}
 
 	public void onWindowFocusChanged(boolean hasFocus) {
-		Slog.i(TAG, "- onWindowFocusChanged - yay! (hasFocus: " + hasFocus + ")");
+		Slog.d(TAG, "- onWindowFocusChanged - yay! (hasFocus: " + hasFocus + ")");
 
 		return;
 	}
@@ -496,7 +496,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
 	/* --- */
 
 	public void setContentView(int layoutResID) throws Exception {
-		Slog.i(TAG, "- setContentView - yay!");
+		Slog.d(TAG, "- setContentView - yay!");
 
 		root_view = getLayoutInflater().inflate(layoutResID, null, false);
 
@@ -649,7 +649,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
 	}
 
 	public void startActivityForResult(Intent intent, int requestCode, Bundle options) {
-		Slog.i(TAG, "startActivityForResult(" + intent + ", " + requestCode + "," + options + ") called");
+		Slog.d(TAG, "startActivityForResult(" + intent + ", " + requestCode + "," + options + ") called");
 		/* AOSP: ACTION_CHOOSER starts the ChooserActivity, which starts the chosen target with
 		 * FLAG_ACTIVITY_FORWARD_RESULT, so its result reaches this activity. ATL has no chooser list: the target is
 		 * the wrapped EXTRA_INTENT (EXTRA_INITIAL_INTENTS, further targets such as a camera, are not offered) */
@@ -728,7 +728,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
 			} catch (IllegalArgumentException e) {
 				held = false;
 			}
-			Slog.i(TAG, "startActivityForResult: role " + role + (held ? " is held" : " is not available"));
+			Slog.d(TAG, "startActivityForResult: role " + role + (held ? " is held" : " is not available"));
 			deliverActivityResult(requestCode, held ? -1 /*RESULT_OK*/ : 0 /*RESULT_CANCELED*/, new Intent());
 		} else if ("android.intent.action.INSTALL_PACKAGE".equals(intent.getAction())) {
 			try {
@@ -1089,7 +1089,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
 
 	@Override
 	public void onContentChanged() {
-		Slog.i(TAG, "- onContentChanged - yay!");
+		Slog.d(TAG, "- onContentChanged - yay!");
 	}
 
 	public boolean onCreateOptionsMenu(Menu menu) {

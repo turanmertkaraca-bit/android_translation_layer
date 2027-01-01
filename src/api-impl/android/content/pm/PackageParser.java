@@ -1390,7 +1390,7 @@ public class PackageParser {
 			}
 		}
 		if (implicitPerms != null) {
-			Slog.i(TAG, implicitPerms.toString());
+			Slog.d(TAG, implicitPerms.toString());
 		}
 
 		final int NS = PackageParser.SPLIT_PERMISSIONS.length;

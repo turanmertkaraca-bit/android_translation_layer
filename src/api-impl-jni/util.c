@@ -119,9 +119,31 @@ gboolean atl_log_below_info_wanted(void)
 	return w;
 }
 
+/* ATL_QUIET_LOG_TAGS: comma-separated exact log tags to drop, off unless set (e.g. Billing for microG's
+ * disabled-billing warnings). ANDROID_LOG_TAGS for debug recordings is independent. */
+gboolean atl_log_tag_quiet(const char *tag)
+{
+	const char *quiet = getenv("ATL_QUIET_LOG_TAGS");
+	if (!quiet || !tag)
+		return FALSE;
+	size_t tag_len = strlen(tag);
+	while (*quiet) {
+		const char *end = strchr(quiet, ',');
+		size_t len = end ? (size_t)(end - quiet) : strlen(quiet);
+		if (len == tag_len && !memcmp(quiet, tag, tag_len))
+			return TRUE;
+		if (!end)
+			break;
+		quiet = end + 1;
+	}
+	return FALSE;
+}
+
 static int android_log_vprintf(int prio, const char *tag, const char *fmt, va_list ap)
 {
 	if (prio < ANDROID_LOG_INFO && !atl_log_below_info_wanted())
+		return 0;
+	if (atl_log_tag_quiet(tag))
 		return 0;
 
 	static __android_log_vprint_type *_android_log_vprintf = NULL;

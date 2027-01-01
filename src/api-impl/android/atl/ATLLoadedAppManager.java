@@ -237,7 +237,7 @@ public final class ATLLoadedAppManager {
 			if (app != null) {
 				return app;
 			}
-			Slog.i(TAG, "Attempting to load " + packageName + " into " + ATLLoadedApp.getPrimaryApplication().pkg.packageName);
+			Slog.d(TAG, "Attempting to load " + packageName + " into " + ATLLoadedApp.getPrimaryApplication().pkg.packageName);
 			File installed_apk_location = new File(ATLPaths.installed_apks_dir, packageName + ".apk");
 			File installed_lib_location = new File(getDataDir(packageName), "lib");
 			if (!installed_apk_location.isFile()) {
@@ -256,7 +256,7 @@ public final class ATLLoadedAppManager {
 				/* LoadedApk.makePaths(): and the libraries stored uncompressed in the APK */
 				if (app.pkg.applicationInfo.primaryCpuAbi != null)
 					native_addLibrarySearchPath(apk_path + "!/lib/" + app.pkg.applicationInfo.primaryCpuAbi);
-				Slog.i(TAG, "loadApplication(\"" + packageName + "\")");
+				Slog.d(TAG, "loadApplication(\"" + packageName + "\")");
 				loaded_packages.put(packageName, app.pkg);
 				loaded_apps.put(packageName, app);
 			} catch (IOException e) {
