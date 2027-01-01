@@ -1,6 +1,7 @@
 #include <gtk/gtk.h>
 #include <arpa/inet.h>
 #include <string.h>
+#include <webp/decode.h>
 
 #include "../defines.h"
 #include "../util.h"
@@ -58,6 +59,49 @@ static void set_out_mime_type(JNIEnv *env, jobject opts, const char *mime)
 	(*env)->DeleteLocalRef(env, opts_class);
 }
 
+/* BitmapFactory.Options.outWidth/outHeight for a bounds-only decode */
+static void set_out_size(JNIEnv *env, jobject opts, jint width, jint height)
+{
+	if (!opts)
+		return;
+	jclass opts_class = (*env)->GetObjectClass(env, opts);
+	(*env)->SetIntField(env, opts, (*env)->GetFieldID(env, opts_class, "outWidth", "I"), width);
+	(*env)->SetIntField(env, opts, (*env)->GetFieldID(env, opts_class, "outHeight", "I"), height);
+	(*env)->DeleteLocalRef(env, opts_class);
+}
+
+/* BitmapFactory.Options.outConfig for a bounds-only decode, named like Bitmap.Config's enum constants */
+static void set_out_config(JNIEnv *env, jobject opts, const char *config_name)
+{
+	if (!opts)
+		return;
+	jclass opts_class = (*env)->GetObjectClass(env, opts);
+	jfieldID field = (*env)->GetFieldID(env, opts_class, "outConfig", "Landroid/graphics/Bitmap$Config;");
+	if (!field) {
+		(*env)->ExceptionClear(env);
+		(*env)->DeleteLocalRef(env, opts_class);
+		return;
+	}
+	jclass config_class = (*env)->FindClass(env, "android/graphics/Bitmap$Config");
+	if (!config_class) {
+		(*env)->ExceptionClear(env);
+		(*env)->DeleteLocalRef(env, opts_class);
+		return;
+	}
+	jfieldID config_field = (*env)->GetStaticFieldID(env, config_class, config_name, "Landroid/graphics/Bitmap$Config;");
+	if (config_field) {
+		jobject config = (*env)->GetStaticObjectField(env, config_class, config_field);
+		if (config) {
+			(*env)->SetObjectField(env, opts, field, config);
+			(*env)->DeleteLocalRef(env, config);
+		}
+	} else {
+		(*env)->ExceptionClear(env);
+	}
+	(*env)->DeleteLocalRef(env, config_class);
+	(*env)->DeleteLocalRef(env, opts_class);
+}
+
 struct _JavaInputStream {
 	GInputStream parent_instance;
 
@@ -88,14 +132,14 @@ static gssize java_input_stream_read(GInputStream *gstream, void *buffer, gsize 
 		return 0;
 	}
 	count = n;
-	jbyte *storage_buf = (*env)->GetByteArrayElements(env, stream->storage, NULL);
-	if (!storage_buf) {
-		(*env)->ExceptionClear(env);
-		g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "no access to the decode buffer");
-		return -1;
+	if (count > 0) {
+		(*env)->GetByteArrayRegion(env, stream->storage, 0, (jsize)count, (jbyte *)buffer);
+		if ((*env)->ExceptionCheck(env)) {
+			(*env)->ExceptionClear(env);
+			g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "no access to the decode buffer");
+			return -1;
+		}
 	}
-	memcpy(buffer, storage_buf, count);
-	(*env)->ReleaseByteArrayElements(env, stream->storage, storage_buf, 0);
 
 	return count;
 }
@@ -200,6 +244,86 @@ static void set_padding(JNIEnv *env, jobject rect, jbyteArray chunk)
 	(*env)->SetIntField(env, rect, (*env)->GetFieldID(env, rect_class, "bottom", "I"), values[3]);
 }
 
+/* the sample factor is rounded down to the nearest power of two, as AOSP's decoder does */
+static int sample_factor(int sample)
+{
+	int factor = 1;
+	while (factor <= sample / 2)
+		factor *= 2;
+	return factor;
+}
+
+/* the header of a WebP image decoded in process by libwebp; animated WebP keeps using the gdk-pixbuf loader, which
+ * decodes the first frame as before */
+typedef struct {
+	int width;
+	int height;
+	gboolean has_alpha;
+} WebPInfo;
+
+static gboolean get_webp_info(const guint8 *data, gsize size, WebPInfo *info)
+{
+	WebPBitstreamFeatures features;
+
+	if (!data || WebPGetFeatures(data, size, &features) != VP8_STATUS_OK)
+		return FALSE;
+	if (features.has_animation || features.width <= 0 || features.height <= 0)
+		return FALSE;
+	info->width = features.width;
+	info->height = features.height;
+	info->has_alpha = features.has_alpha != 0;
+	return TRUE;
+}
+
+/* libwebp decodes and scales in one pass; the pixels go straight into the GdkMemoryTexture, premultiplied like
+ * Skia's bitmaps (MODE_rgbA) when the image has alpha, tightly packed RGB when it does not */
+static GdkTexture *decode_webp(const guint8 *data, gsize size, const WebPInfo *info, int factor)
+{
+	WebPDecoderConfig config;
+	int width = MAX(info->width / factor, 1);
+	int height = MAX(info->height / factor, 1);
+	int channels = info->has_alpha ? 4 : 3;
+	GdkMemoryFormat format;
+
+	if (width > G_MAXINT / channels)
+		return NULL;
+	gsize stride = (gsize)width * channels;
+	if ((gsize)height > G_MAXSIZE / stride)
+		return NULL;
+	gsize pixel_size = stride * height;
+	if (!WebPInitDecoderConfig(&config))
+		return NULL;
+	if (factor > 1) {
+		config.options.use_scaling = 1;
+		config.options.scaled_width = width;
+		config.options.scaled_height = height;
+	}
+	if (info->has_alpha) {
+		config.output_buffer.colorspace = MODE_rgbA;
+		format = GDK_MEMORY_R8G8B8A8_PREMULTIPLIED;
+	} else {
+		config.output_buffer.colorspace = MODE_RGB;
+		format = GDK_MEMORY_R8G8B8;
+	}
+	guint8 *pixels = g_try_malloc(pixel_size);
+	if (!pixels)
+		return NULL;
+	config.output_buffer.is_external_memory = 1;
+	config.output_buffer.width = width;
+	config.output_buffer.height = height;
+	config.output_buffer.u.RGBA.rgba = pixels;
+	config.output_buffer.u.RGBA.stride = (int)stride;
+	config.output_buffer.u.RGBA.size = pixel_size;
+	if (WebPDecode(data, size, &config) != VP8_STATUS_OK) {
+		g_free(pixels);
+		return NULL;
+	}
+	GBytes *bytes = g_bytes_new_take(pixels, pixel_size);
+	GdkTexture *texture = gdk_memory_texture_new(width, height, format, bytes, stride);
+	g_bytes_unref(bytes);
+	return texture;
+}
+
 /* AOSP BitmapFactory.cpp doDecode(): a grayscale image (SkAndroidCodec::computeOutputColorType() gives kGray_8 for an
  * ALPHA_8 request) is decoded into an ALPHA_8 bitmap, its gray values become the alpha. A sample factor picks every
  * factor-th pixel from factor / 2 on, like Skia's sampled decode (SkSampler) */
@@ -229,20 +353,8 @@ static GdkTexture *gray_to_alpha(GdkTexture *gray, int factor)
 	return alpha;
 }
 
-JNIEXPORT jlong JNICALL Java_android_graphics_BitmapFactory_nativeDecodeStream(JNIEnv *env, jclass, jobject is, jbyteArray storage, jobject outPadding, jobject opts, jobjectArray outNinePatchChunk)
+static jlong decode_bytes(JNIEnv *env, GBytes *bytes, jobject outPadding, jobject opts, jobjectArray outNinePatchChunk)
 {
-	set_out_mime_type(env, opts, NULL);
-	GInputStream *stream = java_input_stream_new(env, is, storage);
-	GOutputStream *memory = g_memory_output_stream_new_resizable();
-	gssize spliced = g_output_stream_splice(memory, stream, G_OUTPUT_STREAM_SPLICE_CLOSE_SOURCE | G_OUTPUT_STREAM_SPLICE_CLOSE_TARGET, NULL, NULL);
-	g_object_unref(stream);
-	if (spliced < 0) { // the stream failed (AOSP: the decoder fails, decodeStream returns null)
-		g_object_unref(memory);
-		return 0;
-	}
-	GBytes *bytes = g_memory_output_stream_steal_as_bytes(G_MEMORY_OUTPUT_STREAM(memory));
-	g_object_unref(memory);
-
 	gsize data_size;
 	const guint8 *data = g_bytes_get_data(bytes, &data_size);
 	const char *mime = detect_mime_type(data, data_size);
@@ -260,6 +372,7 @@ JNIEXPORT jlong JNICALL Java_android_graphics_BitmapFactory_nativeDecodeStream(J
 	int sample = 1;
 	jboolean bounds_only = JNI_FALSE;
 	jboolean want_alpha = JNI_FALSE;
+	jboolean prefer_rgb565 = JNI_FALSE;
 	if (opts) {
 		jclass opts_class = (*env)->GetObjectClass(env, opts);
 		bounds_only = (*env)->GetBooleanField(env, opts, (*env)->GetFieldID(env, opts_class, "inJustDecodeBounds", "Z"));
@@ -267,12 +380,36 @@ JNIEXPORT jlong JNICALL Java_android_graphics_BitmapFactory_nativeDecodeStream(J
 			sample = (*env)->GetIntField(env, opts, (*env)->GetFieldID(env, opts_class, "inSampleSize", "I"));
 		jclass config_class = (*env)->FindClass(env, "android/graphics/Bitmap$Config");
 		jobject alpha_8 = (*env)->GetStaticObjectField(env, config_class, (*env)->GetStaticFieldID(env, config_class, "ALPHA_8", "Landroid/graphics/Bitmap$Config;"));
+		jobject rgb_565 = (*env)->GetStaticObjectField(env, config_class, (*env)->GetStaticFieldID(env, config_class, "RGB_565", "Landroid/graphics/Bitmap$Config;"));
 		jobject config = (*env)->GetObjectField(env, opts, (*env)->GetFieldID(env, opts_class, "inPreferredConfig", "Landroid/graphics/Bitmap$Config;"));
 		want_alpha = (*env)->IsSameObject(env, config, alpha_8);
+		prefer_rgb565 = (*env)->IsSameObject(env, config, rgb_565);
 	}
 
 	if (outPadding && !bounds_only) // like AOSP, a decode of the bounds leaves the padding alone
 		set_padding(env, outPadding, chunk);
+
+	int factor = sample_factor(sample);
+
+	/* WebP is decoded in process by libwebp, including a scaled decode for inSampleSize and a header-only
+	 * decode for inJustDecodeBounds. gdk-pixbuf may hand WebP to a sandboxed loader process, fall back to it
+	 * if libwebp cannot decode the image. */
+	WebPInfo webp_info;
+	gboolean webp = mime && !strcmp(mime, "image/webp") && get_webp_info(data, data_size, &webp_info);
+	if (webp && bounds_only) {
+		set_out_size(env, opts, webp_info.width, webp_info.height);
+		/* the same config BitmapFactory.decodeStreamInternal() picks for the decoded texture */
+		set_out_config(env, opts, prefer_rgb565 && !webp_info.has_alpha ? "RGB_565" : "ARGB_8888");
+		set_out_mime_type(env, opts, mime);
+		return 1; // BOUNDS_ONLY_TEXTURE: BitmapFactory.java skips making a Bitmap
+	}
+	if (webp) {
+		GdkTexture *texture = decode_webp(data, data_size, &webp_info, factor);
+		if (texture) {
+			set_out_mime_type(env, opts, mime);
+			return _INTPTR(texture);
+		}
+	}
 
 	/* GTK decodes PNG, JPEG and TIFF itself, in process. gdk-pixbuf may hand every image to a sandboxed
 	 * loader process (glycin), which costs about a millisecond even for a small icon, and apps decode
@@ -280,17 +417,12 @@ JNIEXPORT jlong JNICALL Java_android_graphics_BitmapFactory_nativeDecodeStream(J
 	if (sample <= 1 || want_alpha) {
 		GdkTexture *texture = gdk_texture_new_from_bytes(bytes, NULL);
 		if (texture && want_alpha && gdk_texture_get_format(texture) == GDK_MEMORY_G8) {
-			int factor = 1;
-			while (factor * 2 <= sample) // the same power of two as the subsampling below
-				factor *= 2;
 			GdkTexture *alpha = gray_to_alpha(texture, factor);
 			g_object_unref(texture);
-			g_bytes_unref(bytes);
 			set_out_mime_type(env, opts, mime);
 			return _INTPTR(alpha);
 		}
 		if (texture && sample <= 1) {
-			g_bytes_unref(bytes);
 			set_out_mime_type(env, opts, mime);
 			return _INTPTR(texture);
 		}
@@ -298,7 +430,6 @@ JNIEXPORT jlong JNICALL Java_android_graphics_BitmapFactory_nativeDecodeStream(J
 	}
 
 	GInputStream *memory_stream = g_memory_input_stream_new_from_bytes(bytes);
-	g_bytes_unref(bytes);
 	GError *error = NULL;
 	GdkPixbuf *pixbuf = gdk_pixbuf_new_from_stream(memory_stream, NULL, &error);
 	g_object_unref(memory_stream);
@@ -312,9 +443,6 @@ JNIEXPORT jlong JNICALL Java_android_graphics_BitmapFactory_nativeDecodeStream(J
 	}
 
 	if (sample > 1) {
-		int factor = 1;
-		while (factor * 2 <= sample) // round down to the nearest power of two, as AOSP's decoder does
-			factor *= 2;
 		int width = gdk_pixbuf_get_width(pixbuf) / factor;
 		int height = gdk_pixbuf_get_height(pixbuf) / factor;
 		GdkPixbuf *scaled = gdk_pixbuf_scale_simple(pixbuf, width < 1 ? 1 : width, height < 1 ? 1 : height, GDK_INTERP_BILINEAR);
@@ -328,6 +456,50 @@ JNIEXPORT jlong JNICALL Java_android_graphics_BitmapFactory_nativeDecodeStream(J
 	g_object_unref(pixbuf);
 	set_out_mime_type(env, opts, mime);
 	return _INTPTR(texture);
+}
+
+JNIEXPORT jlong JNICALL Java_android_graphics_BitmapFactory_nativeDecodeStream(JNIEnv *env, jclass, jobject is, jbyteArray storage, jobject outPadding, jobject opts, jobjectArray outNinePatchChunk)
+{
+	set_out_mime_type(env, opts, NULL);
+	GInputStream *stream = java_input_stream_new(env, is, storage);
+	GOutputStream *memory = g_memory_output_stream_new_resizable();
+	gssize spliced = g_output_stream_splice(memory, stream, G_OUTPUT_STREAM_SPLICE_CLOSE_SOURCE | G_OUTPUT_STREAM_SPLICE_CLOSE_TARGET, NULL, NULL);
+	g_object_unref(stream);
+	if (spliced < 0) { // the stream failed (AOSP: the decoder fails, decodeStream returns null)
+		g_object_unref(memory);
+		return 0;
+	}
+	GBytes *bytes = g_memory_output_stream_steal_as_bytes(G_MEMORY_OUTPUT_STREAM(memory));
+	g_object_unref(memory);
+
+	jlong texture = decode_bytes(env, bytes, outPadding, opts, outNinePatchChunk);
+	g_bytes_unref(bytes);
+	return texture;
+}
+
+JNIEXPORT jlong JNICALL Java_android_graphics_BitmapFactory_nativeDecodeByteArrayTexture(JNIEnv *env, jclass, jbyteArray data, jint offset, jint length, jobject opts, jobjectArray outNinePatchChunk)
+{
+	set_out_mime_type(env, opts, NULL);
+	if (!data)
+		return 0;
+	jsize array_length = (*env)->GetArrayLength(env, data);
+	if (offset < 0 || length < 0 || offset > array_length || length > array_length - offset)
+		return 0;
+	guint8 *buffer = g_try_malloc(length > 0 ? (gsize)length : 1);
+	if (!buffer)
+		return 0;
+	if (length > 0) {
+		(*env)->GetByteArrayRegion(env, data, offset, length, (jbyte *)buffer);
+		if ((*env)->ExceptionCheck(env)) {
+			(*env)->ExceptionClear(env);
+			g_free(buffer);
+			return 0;
+		}
+	}
+	GBytes *bytes = g_bytes_new_take(buffer, length);
+	jlong texture = decode_bytes(env, bytes, NULL, opts, outNinePatchChunk);
+	g_bytes_unref(bytes);
+	return texture;
 }
 
 JNIEXPORT jboolean JNICALL Java_android_graphics_BitmapFactory_nativeIsAlpha8(JNIEnv *env, jclass, jlong texture_ptr)
