@@ -35,6 +35,22 @@ JNIEXPORT jlong JNICALL Java_android_graphics_Bitmap_native_1copy_1surface
 
 /*
  * Class:     android_graphics_Bitmap
+ * Method:    native_get_texture_size
+ * Signature: (J)J
+ */
+JNIEXPORT jlong JNICALL Java_android_graphics_Bitmap_native_1get_1texture_1size
+  (JNIEnv *, jclass, jlong);
+
+/*
+ * Class:     android_graphics_Bitmap
+ * Method:    native_get_surface_size
+ * Signature: (J)J
+ */
+JNIEXPORT jlong JNICALL Java_android_graphics_Bitmap_native_1get_1surface_1size
+  (JNIEnv *, jclass, jlong);
+
+/*
+ * Class:     android_graphics_Bitmap
  * Method:    native_get_width
  * Signature: (J)I
  */
@@ -83,10 +99,26 @@ JNIEXPORT void JNICALL Java_android_graphics_Bitmap_native_1get_1pixels
 
 /*
  * Class:     android_graphics_Bitmap
+ * Method:    native_get_pixels_texture
+ * Signature: (J[IIIIIIII)V
+ */
+JNIEXPORT void JNICALL Java_android_graphics_Bitmap_native_1get_1pixels_1texture
+  (JNIEnv *, jclass, jlong, jintArray, jint, jint, jint, jint, jint, jint, jint);
+
+/*
+ * Class:     android_graphics_Bitmap
  * Method:    native_copy_to_buffer
  * Signature: (JLjava/nio/Buffer;II)V
  */
 JNIEXPORT void JNICALL Java_android_graphics_Bitmap_native_1copy_1to_1buffer
+  (JNIEnv *, jclass, jlong, jobject, jint, jint);
+
+/*
+ * Class:     android_graphics_Bitmap
+ * Method:    native_copy_texture_to_buffer
+ * Signature: (JLjava/nio/Buffer;II)V
+ */
+JNIEXPORT void JNICALL Java_android_graphics_Bitmap_native_1copy_1texture_1to_1buffer
   (JNIEnv *, jclass, jlong, jobject, jint, jint);
 
 /*
