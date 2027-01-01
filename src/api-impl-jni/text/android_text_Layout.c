@@ -138,15 +138,96 @@ JNIEXPORT void JNICALL Java_android_text_Layout_native_1set_1alignment(JNIEnv *e
 	pango_layout_set_alignment(PANGO_LAYOUT(_PTR(layout)), pango_alignments[alignment]);
 }
 
+/* per-line metrics of a PangoLayout, valid while its serial is unchanged */
+typedef struct {
+	PangoRectangle logical; /* layout coordinates, including alignment and line spacing */
+	PangoRectangle line_logical; /* relative to the line's origin */
+	int baseline; /* layout coordinates, Pango units */
+	int start_index; /* bytes */
+	int length; /* bytes */
+} LayoutLineMetrics;
+
+typedef struct {
+	guint serial;
+	int count;
+	LayoutLineMetrics lines[];
+} LayoutMetricsCache;
+
+static void layout_metrics_cache_free(gpointer data)
+{
+	g_free(data);
+}
+
+/* PangoLayoutIter builds the extents and baselines of all lines; computing them once per layout serial avoids
+ * recreating the iterator and walking the lines again for every line metric JNI call */
+static LayoutMetricsCache *get_layout_metrics(PangoLayout *pango_layout)
+{
+	guint serial = pango_layout_get_serial(pango_layout);
+	LayoutMetricsCache *cache = g_object_get_data(G_OBJECT(pango_layout), "atl-line-metrics");
+	if (cache && cache->serial == serial)
+		return cache;
+
+	/* builds the lines and can bump the serial if the PangoContext changed */
+	int count = pango_layout_get_line_count(pango_layout);
+	serial = pango_layout_get_serial(pango_layout);
+	if (count < 0)
+		count = 0;
+	cache = g_malloc0(sizeof(LayoutMetricsCache) + sizeof(LayoutLineMetrics) * (gsize)count);
+	cache->serial = serial;
+	cache->count = count;
+	if (count > 0) {
+		PangoLayoutIter *pango_iter = pango_layout_get_iter(pango_layout);
+		int i = 0;
+		do {
+			PangoLayoutLine *line = pango_layout_iter_get_line_readonly(pango_iter);
+			LayoutLineMetrics *metrics = &cache->lines[i];
+			pango_layout_iter_get_line_extents(pango_iter, NULL, &metrics->logical);
+			metrics->baseline = pango_layout_iter_get_baseline(pango_iter);
+			pango_layout_line_get_extents(line, NULL, &metrics->line_logical);
+			metrics->start_index = pango_layout_line_get_start_index(line);
+			metrics->length = pango_layout_line_get_length(line);
+			i++;
+		} while (i < count && pango_layout_iter_next_line(pango_iter));
+		pango_layout_iter_free(pango_iter);
+		cache->count = i;
+	}
+	g_object_set_data_full(G_OBJECT(pango_layout), "atl-line-metrics", cache, layout_metrics_cache_free);
+	return cache;
+}
+
+static const LayoutLineMetrics *get_line_metrics_at(PangoLayout *pango_layout, int line)
+{
+	LayoutMetricsCache *cache = get_layout_metrics(pango_layout);
+	if (!cache || line < 0 || line >= cache->count)
+		return NULL;
+	return &cache->lines[line];
+}
+
+static const LayoutLineMetrics *get_line_metrics_clamped(PangoLayout *pango_layout, int line)
+{
+	LayoutMetricsCache *cache = get_layout_metrics(pango_layout);
+	if (!cache || cache->count <= 0)
+		return NULL;
+	if (line < 0)
+		line = 0;
+	else if (line >= cache->count)
+		line = cache->count - 1;
+	return &cache->lines[line];
+}
+
 /* the extents of a line in layout coordinates, which include the offset from the alignment
  * (pango_layout_line_get_extents() is relative to the line's own origin) */
 static void line_extents(PangoLayout *pango_layout, int line, PangoRectangle *logical_rect)
 {
-	PangoLayoutIter *pango_iter = pango_layout_get_iter(pango_layout);
-	for (int i = 0; i < line && pango_layout_iter_next_line(pango_iter); i++)
-		;
-	pango_layout_iter_get_line_extents(pango_iter, NULL, logical_rect);
-	pango_layout_iter_free(pango_iter);
+	const LayoutLineMetrics *metrics = get_line_metrics_clamped(pango_layout, line);
+	if (metrics) {
+		*logical_rect = metrics->logical;
+	} else {
+		logical_rect->x = 0;
+		logical_rect->y = 0;
+		logical_rect->width = 0;
+		logical_rect->height = 0;
+	}
 }
 
 /* AOSP adds (mult - 1) * line height + add between lines, not after the last one; Pango's spacing
@@ -211,27 +292,34 @@ JNIEXPORT jint JNICALL Java_android_text_Layout_native_1get_1line_1count(JNIEnv 
 JNIEXPORT jint JNICALL Java_android_text_Layout_native_1get_1line_1start(JNIEnv *env, jobject object, jlong layout, jint line)
 {
 	PangoLayout *pango_layout = _PTR(layout);
-	PangoLayoutLine *pango_line = pango_layout_get_line_readonly(pango_layout, line);
-	int byte_index = pango_layout_line_get_start_index(pango_line);
-	return byte_to_utf16_offset(pango_layout_get_text(pango_layout), byte_index);
+	const LayoutLineMetrics *metrics = get_line_metrics_at(pango_layout, line);
+	if (!metrics)
+		return 0;
+	return byte_to_utf16_offset(pango_layout_get_text(pango_layout), metrics->start_index);
 }
 
 JNIEXPORT jint JNICALL Java_android_text_Layout_native_1get_1line_1end(JNIEnv *env, jobject object, jlong layout, jint line)
 {
 	PangoLayout *pango_layout = _PTR(layout);
-	PangoLayoutLine *pango_line = pango_layout_get_line_readonly(pango_layout, line);
-	int byte_index = pango_layout_line_get_start_index(pango_line) + pango_layout_line_get_length(pango_line);
-	return byte_to_utf16_offset(pango_layout_get_text(pango_layout), byte_index);
+	const LayoutLineMetrics *metrics = get_line_metrics_at(pango_layout, line);
+	if (!metrics)
+		return 0;
+	return byte_to_utf16_offset(pango_layout_get_text(pango_layout), metrics->start_index + metrics->length);
 }
 
 static void get_line_metrics(PangoLayout *pango_layout, jint line, int *baseline, PangoRectangle *logical_rect)
 {
-	PangoLayoutIter *pango_iter = pango_layout_get_iter(pango_layout);
-	while (line--)
-		pango_layout_iter_next_line(pango_iter);
-	*baseline = pango_layout_iter_get_baseline(pango_iter) / PANGO_SCALE;
-	pango_layout_line_get_extents(pango_layout_iter_get_line_readonly(pango_iter), NULL, logical_rect);
-	pango_layout_iter_free(pango_iter);
+	const LayoutLineMetrics *metrics = get_line_metrics_clamped(pango_layout, line);
+	if (!metrics) {
+		*baseline = 0;
+		logical_rect->x = 0;
+		logical_rect->y = 0;
+		logical_rect->width = 0;
+		logical_rect->height = 0;
+		return;
+	}
+	*baseline = metrics->baseline / PANGO_SCALE;
+	*logical_rect = metrics->line_logical;
 }
 
 JNIEXPORT jint JNICALL Java_android_text_Layout_native_1get_1line_1top(JNIEnv *env, jobject object, jlong layout, jint line)
@@ -268,10 +356,10 @@ JNIEXPORT jfloat JNICALL Java_android_text_Layout_native_1get_1line_1right(JNIEn
  * the line when the width was cut down to whole pixels */
 JNIEXPORT jfloat JNICALL Java_android_text_Layout_native_1get_1line_1width(JNIEnv *env, jobject object, jlong layout, jint line)
 {
-	PangoLayoutLine *pango_line = pango_layout_get_line_readonly(PANGO_LAYOUT(_PTR(layout)), line);
-	PangoRectangle logical_rect;
-	pango_layout_line_get_extents(pango_line, NULL, &logical_rect);
-	return (jfloat)logical_rect.width / PANGO_SCALE;
+	const LayoutLineMetrics *metrics = get_line_metrics_at(_PTR(layout), line);
+	if (!metrics)
+		return 0;
+	return (jfloat)metrics->line_logical.width / PANGO_SCALE;
 }
 
 JNIEXPORT jint JNICALL Java_android_text_Layout_native_1get_1line_1baseline(JNIEnv *env, jobject object, jlong layout, jint line)
@@ -284,20 +372,18 @@ JNIEXPORT jint JNICALL Java_android_text_Layout_native_1get_1line_1baseline(JNIE
 
 JNIEXPORT jint JNICALL Java_android_text_Layout_native_1get_1line_1ascent(JNIEnv *env, jobject object, jlong layout, jint line)
 {
-	PangoLayout *pango_layout = _PTR(layout);
-	PangoLayoutLine *pango_line = pango_layout_get_line_readonly(pango_layout, line);
-	PangoRectangle logical_rect;
-	pango_layout_line_get_extents(pango_line, NULL, &logical_rect);
-	return -PANGO_ASCENT(logical_rect) / PANGO_SCALE;
+	const LayoutLineMetrics *metrics = get_line_metrics_at(_PTR(layout), line);
+	if (!metrics)
+		return 0;
+	return -PANGO_ASCENT(metrics->line_logical) / PANGO_SCALE;
 }
 
 JNIEXPORT jint JNICALL Java_android_text_Layout_native_1get_1line_1descent(JNIEnv *env, jobject object, jlong layout, jint line)
 {
-	PangoLayout *pango_layout = _PTR(layout);
-	PangoLayoutLine *pango_line = pango_layout_get_line_readonly(pango_layout, line);
-	PangoRectangle logical_rect;
-	pango_layout_line_get_extents(pango_line, NULL, &logical_rect);
-	return PANGO_DESCENT(logical_rect) / PANGO_SCALE;
+	const LayoutLineMetrics *metrics = get_line_metrics_at(_PTR(layout), line);
+	if (!metrics)
+		return 0;
+	return PANGO_DESCENT(metrics->line_logical) / PANGO_SCALE;
 }
 
 /* for the line table of Layout's paragraph mode: the ascent (negative) and the descent of the line rounded outwards,
