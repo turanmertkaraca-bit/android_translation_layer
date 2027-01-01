@@ -817,6 +817,8 @@ static gboolean appearance_apply_change_on_main(const struct appearance_change *
 	return TRUE;
 }
 
+static gboolean appearance_pending_change_idle(gpointer user_data);
+
 /* main thread: take and apply the latest coalesced change */
 static void appearance_flush_pending_change_on_main(void)
 {
