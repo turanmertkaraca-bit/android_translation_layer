@@ -46,6 +46,9 @@ public final class ATLLoadedApp {
 	private final static String TAG = "ATLLoadedApp";
 	public static final Set<String> play_services = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
 	    "com.android.vending", "com.google.android.gms", "com.google.android.gsf")));
+	/* profiles already registered with VMRuntime.registerAppInfo(): loading a package twice must not duplicate them */
+	private static final Set<String> registered_profiles = new HashSet<>();
+	private static boolean register_profile_warned;
 	private static ATLLoadedApp system_application;
 	private static volatile ATLLoadedApp primary_application;
 	/* while getPrimaryApplication() loads the app: the thread that loads it, and its package once parsed. Code of the
@@ -352,7 +355,9 @@ public final class ATLLoadedApp {
 		parseSplitApks(packageParser, pkg, mainApk, classLoader, outError);
 		if (primary) {
 			primary_loading_pkg = pkg;
-			registerProfile(apkPaths);
+			registerPrimaryProfile(apkPaths);
+		} else {
+			registerForeignProfile(pkg, apkPaths);
 		}
 		return new ATLLoadedApp(track(resources, null), classLoader, pkg);
 	}
@@ -361,14 +366,58 @@ public final class ATLLoadedApp {
 	 * ActivityThread does with VMRuntime.registerAppInfo(profile, codePaths) after loading an app.
 	 * ATL passes -Djava.class.path (not -cp), so the runtime starts with no class path and the
 	 * profile saver would otherwise have nothing to record. ATL_PROFILE_PATH names the output
-	 * profile file (must exist, e.g. touched or seeded with the baseline profile by the starter). */
-	private static void registerProfile(String[] codePaths) {
+	 * profile file of the primary app (must exist, e.g. touched or seeded with the baseline
+	 * profile by the starter). ATL_PROFILE_DIR names a directory of per-package profiles
+	 * (<packageName>.prof) for packages that ATL loads into another app's process (Play
+	 * Services/microG); only an existing non-empty profile is registered. The old
+	 * registerAppInfo(String, String[]) overload adds another tracked profile per call
+	 * (ProfileSaver::AddTrackedLocations), so each loaded package gets its own profile file. */
+	private static void registerPrimaryProfile(String[] codePaths) {
 		String profile = System.getenv("ATL_PROFILE_PATH");
 		if (profile == null || profile.isEmpty())
 			return;
+		registerProfile(profile, codePaths);
+	}
+
+	private static void registerForeignProfile(PackageParser.Package pkg, String[] codePaths) {
+		String profileDir = System.getenv("ATL_PROFILE_DIR");
+		String packageName = pkg.packageName;
+		if (profileDir == null || profileDir.isEmpty() || packageName == null || packageName.isEmpty())
+			return;
+		/* package names come from the APK manifest: never let one name a path outside the profile directory */
+		if (packageName.indexOf('/') >= 0 || packageName.indexOf('\\') >= 0 || packageName.indexOf('\0') >= 0)
+			return;
+		File profileFile = new File(profileDir, packageName + ".prof");
+		try {
+			if (!profileFile.isFile() || profileFile.length() <= 0)
+				return;
+		} catch (SecurityException e) {
+			return;
+		}
+		registerProfile(profileFile.getPath(), codePaths);
+	}
+
+	/* ProfileSaver::AddTrackedLocations accepts several tracked profiles; remember what was registered so
+	 * loading the same package again (loadFromPath() twice) does not register it again. Failures (e.g. a
+	 * runtime without registerAppInfo) are not fatal and the warning is only logged once, not per package. */
+	private static void registerProfile(String profile, String[] codePaths) {
+		if (codePaths == null || codePaths.length == 0)
+			return;
+		String key = profile + '\0' + String.join("\0", codePaths);
+		synchronized (registered_profiles) {
+			if (registered_profiles.contains(key))
+				return;
+			registered_profiles.add(key);
+		}
 		try {
 			dalvik.system.VMRuntime.registerAppInfo(profile, codePaths);
 		} catch (Throwable t) {
+			synchronized (registered_profiles) {
+				registered_profiles.remove(key);
+				if (register_profile_warned)
+					return;
+				register_profile_warned = true;
+			}
 			Slog.w(TAG, "registerAppInfo(" + profile + ") failed", t);
 		}
 	}
