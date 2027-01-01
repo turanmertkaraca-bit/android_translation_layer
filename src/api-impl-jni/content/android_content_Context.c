@@ -80,10 +80,14 @@ static void monitor_changed_cb(GdkSurface *surface, GdkMonitor *monitor, jobject
 /* protected by appearance_state_lock: GDBus callbacks may run on a worker that iterates the default main
  * context, while Context native methods may read the values on another thread */
 static GMutex appearance_state_lock;
+static GCond appearance_state_cond;
 static guint32 color_scheme = 0; // 0: no preference, 1: prefer dark, 2: prefer light
 static guint32 contrast = 0;     // 0: no preference, 1: high contrast
 static guint32 accent_color = 0; // ARGB, 0: none
 static gboolean appearance_from_portal = FALSE;
+/* incremented whenever the desired appearance changes, so an older snapshot cannot overwrite newer
+ * applied state */
+static guint64 appearance_state_generation = 0;
 
 /* incremented for each key a SettingChanged signal updated; the reply of the initial ReadAll is older than
  * any signal received after it was sent, so it must not overwrite the keys that changed while it was in
@@ -100,8 +104,10 @@ static guint64 appearance_key_seq[APPEARANCE_KEY_COUNT];
  * answers, so a warm start does not wait for it */
 #define APPEARANCE_CACHE_DIR  "atl"
 #define APPEARANCE_CACHE_FILE "appearance.ini"
+#define APPEARANCE_RETRY_TIMEOUT_MS 20
 
 static GMutex appearance_cache_lock;
+/* protected by appearance_state_lock */
 static gboolean appearance_cache_loading = FALSE;
 static gboolean appearance_cache_loaded = FALSE;
 static gboolean appearance_portal_started = FALSE;
@@ -113,6 +119,7 @@ static gboolean appearance_pending = FALSE;
 static guint32 appearance_applied_night = 0;
 static jfloat appearance_applied_contrast = 0;
 static guint32 appearance_applied_accent = 0;
+static guint64 appearance_applied_generation = 0;
 
 /* coalesced Java/JNI appearance update, applied on the main thread with the latest portal state; protected
  * by appearance_state_lock */
@@ -122,6 +129,7 @@ struct appearance_change {
 	jint night;
 	jfloat contrast;
 	guint32 accent;
+	guint64 generation;
 };
 static struct appearance_change appearance_pending_change;
 static gboolean appearance_change_scheduled = FALSE;
@@ -151,11 +159,10 @@ static gboolean appearance_seat_hooked;
 
 static gboolean appearance_on_main_thread(void)
 {
-	if (main_thread_id)
-		return g_thread_self() == main_thread_id;
-	/* main_thread_id is assigned by prepare_main_looper() during startup. Before that, only the thread
-	 * that owns the default main context may touch GTK: an early worker must not be mistaken for main. */
-	return g_main_context_is_owner(g_main_context_default());
+	/* main_thread_id is assigned by prepare_main_looper() during startup. Before that, do not guess from
+	 * default-context ownership: a worker iterating the context must not be mistaken for main and touch
+	 * GTK; early callers defer to the main loop instead. */
+	return main_thread_id != NULL && g_thread_self() == main_thread_id;
 }
 
 static void appearance_snapshot_apply_fallback(struct appearance_gtk_snapshot *snapshot)
@@ -276,11 +283,11 @@ static void appearance_flush_snapshot_config_update_on_main(void)
 		return;
 	g_mutex_lock(&appearance_state_lock);
 	gboolean ready = appearance_ready;
-	g_mutex_unlock(&appearance_state_lock);
-	if (!ready) {
+	if (!ready)
 		appearance_config_update_pending = TRUE;
+	g_mutex_unlock(&appearance_state_lock);
+	if (!ready)
 		return;
-	}
 	appearance_update_config_from_snapshot_on_main();
 }
 
@@ -429,8 +436,9 @@ static gboolean appearance_gtk_snapshot_refresh_cb(gpointer user_data)
 {
 	(void)user_data;
 	if (!appearance_on_main_thread()) {
-		/* a worker iterated the default context: leave the scheduled flag set and retry on an idle */
-		g_idle_add(appearance_gtk_snapshot_refresh_cb, NULL);
+		/* a worker iterated the default context: leave the scheduled flag set and retry later with a
+		 * timeout, not an always-ready idle that would spin */
+		g_timeout_add(APPEARANCE_RETRY_TIMEOUT_MS, appearance_gtk_snapshot_refresh_cb, NULL);
 		return G_SOURCE_REMOVE;
 	}
 	g_mutex_lock(&appearance_gtk_snapshot_lock);
@@ -499,42 +507,74 @@ static int appearance_key_index(const char *key)
 	return -1;
 }
 
-static jint appearance_ui_mode_night(void)
+struct appearance_state_snapshot {
+	gboolean from_portal;
+	guint32 color_scheme;
+	guint32 contrast;
+	guint32 accent_color;
+	guint64 generation;
+};
+
+struct appearance_values {
+	jint night;
+	jfloat contrast;
+	guint32 accent;
+};
+
+/* one locked snapshot of the portal/fallback state, so night mode, contrast and accent always come from
+ * the same generation */
+static struct appearance_state_snapshot appearance_get_state_snapshot(void)
 {
+	struct appearance_state_snapshot snapshot;
 	g_mutex_lock(&appearance_state_lock);
-	gboolean from_portal = appearance_from_portal;
-	guint32 scheme = color_scheme;
+	snapshot.from_portal = appearance_from_portal;
+	snapshot.color_scheme = color_scheme;
+	snapshot.contrast = contrast;
+	snapshot.accent_color = accent_color;
+	snapshot.generation = appearance_state_generation;
 	g_mutex_unlock(&appearance_state_lock);
-	gboolean dark;
-	if (from_portal) {
-		dark = scheme == 1;
-	} else if (appearance_on_main_thread()) {
-		dark = appearance_gtk_settings_dark();
+	return snapshot;
+}
+
+static gboolean appearance_gtk_dark_current(void)
+{
+	if (appearance_on_main_thread()) {
+		gboolean dark = appearance_gtk_settings_dark();
 		g_mutex_lock(&appearance_gtk_snapshot_lock);
 		appearance_gtk_snapshot.dark = dark;
 		g_mutex_unlock(&appearance_gtk_snapshot_lock);
-	} else {
-		struct appearance_gtk_snapshot snapshot;
-		appearance_get_gtk_snapshot(&snapshot);
-		dark = snapshot.dark;
+		return dark;
 	}
-	return dark ? /*UI_MODE_NIGHT_YES*/ 0x20 : /*UI_MODE_NIGHT_NO*/ 0x10;
+	struct appearance_gtk_snapshot snapshot;
+	appearance_get_gtk_snapshot(&snapshot);
+	return snapshot.dark;
 }
 
-static jfloat appearance_contrast(void)
+/* consistent Java-visible values (night mode, contrast, accent) and the state generation they came from;
+ * never call GTK while holding appearance_state_lock */
+static void appearance_get_values(struct appearance_values *values, guint64 *generation_out)
 {
-	g_mutex_lock(&appearance_state_lock);
-	gboolean high_contrast = contrast == 1;
-	g_mutex_unlock(&appearance_state_lock);
-	return high_contrast ? 1.0f : 0.0f;
-}
-
-static guint32 appearance_accent_color(void)
-{
-	g_mutex_lock(&appearance_state_lock);
-	guint32 accent = accent_color;
-	g_mutex_unlock(&appearance_state_lock);
-	return accent;
+	for (;;) {
+		struct appearance_state_snapshot snapshot = appearance_get_state_snapshot();
+		if (snapshot.from_portal) {
+			values->night = snapshot.color_scheme == 1 ? /*UI_MODE_NIGHT_YES*/ 0x20 : /*UI_MODE_NIGHT_NO*/ 0x10;
+			values->contrast = snapshot.contrast == 1 ? 1.0f : 0.0f;
+			values->accent = snapshot.accent_color;
+			if (generation_out)
+				*generation_out = snapshot.generation;
+			return;
+		}
+		gboolean dark = appearance_gtk_dark_current();
+		struct appearance_state_snapshot check = appearance_get_state_snapshot();
+		if (check.from_portal || check.generation != snapshot.generation)
+			continue; /* the portal state arrived while GTK was read: take the portal snapshot */
+		values->night = dark ? /*UI_MODE_NIGHT_YES*/ 0x20 : /*UI_MODE_NIGHT_NO*/ 0x10;
+		values->contrast = 0.0f;
+		values->accent = 0;
+		if (generation_out)
+			*generation_out = snapshot.generation;
+		return;
+	}
 }
 
 static GMutex appearance_gtk_color_scheme_lock;
@@ -560,8 +600,8 @@ static gboolean appearance_apply_gtk_color_scheme_on_main(gpointer user_data)
 {
 	(void)user_data;
 	if (!appearance_on_main_thread()) {
-		/* a worker iterated the default context: leave the scheduled flag set and retry on an idle */
-		g_idle_add(appearance_apply_gtk_color_scheme_on_main, NULL);
+		/* a worker iterated the default context: leave the scheduled flag set and retry later */
+		g_timeout_add(APPEARANCE_RETRY_TIMEOUT_MS, appearance_apply_gtk_color_scheme_on_main, NULL);
 		return G_SOURCE_REMOVE;
 	}
 	g_mutex_lock(&appearance_gtk_color_scheme_lock);
@@ -598,25 +638,34 @@ static gboolean appearance_setting(const char *namespace, const char *key, GVari
 		return FALSE;
 	gboolean scheme_changed = FALSE;
 	guint32 scheme = 0;
+	gboolean changed = FALSE;
 	g_mutex_lock(&appearance_state_lock);
+	gboolean was_from_portal = appearance_from_portal;
 	if (!strcmp(key, "color-scheme") && g_variant_is_of_type(value, G_VARIANT_TYPE_UINT32)) {
-		color_scheme = g_variant_get_uint32(value);
-		scheme = color_scheme;
+		guint32 new_scheme = g_variant_get_uint32(value);
+		changed = color_scheme != new_scheme;
+		color_scheme = new_scheme;
+		scheme = new_scheme;
 		scheme_changed = TRUE;
 	} else if (!strcmp(key, "contrast") && g_variant_is_of_type(value, G_VARIANT_TYPE_UINT32)) {
-		contrast = g_variant_get_uint32(value);
+		guint32 new_contrast = g_variant_get_uint32(value);
+		changed = contrast != new_contrast;
+		contrast = new_contrast;
 	} else if (!strcmp(key, "accent-color") && g_variant_is_of_type(value, G_VARIANT_TYPE("(ddd)"))) {
 		double r, g, b;
 		g_variant_get(value, "(ddd)", &r, &g, &b);
+		guint32 new_accent = 0;
 		if (r >= 0 && r <= 1 && g >= 0 && g <= 1 && b >= 0 && b <= 1)
-			accent_color = 0xff000000 | (guint32)lround(r * 255) << 16 | (guint32)lround(g * 255) << 8 | (guint32)lround(b * 255);
-		else
-			accent_color = 0;
+			new_accent = 0xff000000 | (guint32)lround(r * 255) << 16 | (guint32)lround(g * 255) << 8 | (guint32)lround(b * 255);
+		changed = accent_color != new_accent;
+		accent_color = new_accent;
 	} else {
 		g_mutex_unlock(&appearance_state_lock);
 		return FALSE;
 	}
 	appearance_from_portal = TRUE;
+	if (changed || !was_from_portal)
+		appearance_state_generation++;
 	g_mutex_unlock(&appearance_state_lock);
 	if (scheme_changed)
 		appearance_apply_gtk_color_scheme(scheme);
@@ -638,7 +687,13 @@ static gboolean appearance_load_cache(void)
 {
 	char *path = appearance_cache_path();
 	GKeyFile *key_file = g_key_file_new();
-	gboolean loaded = g_key_file_load_from_file(key_file, path, G_KEY_FILE_NONE, NULL);
+	gboolean loaded = FALSE;
+	gboolean apply_scheme = FALSE;
+	guint32 loaded_scheme = 0;
+
+	/* lock order: appearance_cache_lock -> appearance_state_lock (never the reverse) */
+	g_mutex_lock(&appearance_cache_lock);
+	loaded = g_key_file_load_from_file(key_file, path, G_KEY_FILE_NONE, NULL);
 	g_free(path);
 	if (loaded) {
 		GError *error = NULL;
@@ -655,28 +710,39 @@ static gboolean appearance_load_cache(void)
 		loaded = have_scheme && have_contrast && have_accent;
 		if (loaded) {
 			g_mutex_lock(&appearance_state_lock);
-			color_scheme = (guint32)cache_scheme;
-			contrast = (guint32)cache_contrast;
-			accent_color = (guint32)cache_accent;
+			guint32 new_scheme = (guint32)cache_scheme;
+			guint32 new_contrast = (guint32)cache_contrast;
+			guint32 new_accent = (guint32)cache_accent;
+			gboolean changed = !appearance_from_portal || color_scheme != new_scheme || contrast != new_contrast || accent_color != new_accent;
+			color_scheme = new_scheme;
+			contrast = new_contrast;
+			accent_color = new_accent;
 			appearance_from_portal = TRUE;
+			if (changed)
+				appearance_state_generation++;
 			g_mutex_unlock(&appearance_state_lock);
-			appearance_apply_gtk_color_scheme((guint32)cache_scheme);
+			loaded_scheme = new_scheme;
+			apply_scheme = TRUE;
 		}
 	}
 	g_key_file_free(key_file);
+	g_mutex_unlock(&appearance_cache_lock);
+	if (apply_scheme)
+		appearance_apply_gtk_color_scheme(loaded_scheme);
 	return loaded;
 }
 
 /* g_file_set_contents() writes a temporary file in the same directory and renames it, so a reader never
- * sees a partial cache (and concurrent app processes leave a whole one). The snapshot is taken under the
- * state lock and writes are serialized, since the portal callbacks writing it may run on a worker. */
+ * sees a partial cache (and concurrent app processes leave a whole one). Taking the cache lock before the
+ * state snapshot serializes snapshot+write, so an older snapshot can never overwrite a newer save. */
 static void appearance_save_cache(void)
 {
-	g_mutex_lock(&appearance_state_lock);
-	guint32 scheme = color_scheme;
-	guint32 contrast_value = contrast;
-	guint32 accent = accent_color;
-	g_mutex_unlock(&appearance_state_lock);
+	g_mutex_lock(&appearance_cache_lock);
+	/* lock order: appearance_cache_lock -> appearance_state_lock (never the reverse) */
+	struct appearance_state_snapshot snapshot = appearance_get_state_snapshot();
+	guint32 scheme = snapshot.color_scheme;
+	guint32 contrast_value = snapshot.contrast;
+	guint32 accent = snapshot.accent_color;
 	GKeyFile *key_file = g_key_file_new();
 	g_key_file_set_uint64(key_file, "appearance", "color-scheme", scheme);
 	g_key_file_set_uint64(key_file, "appearance", "contrast", contrast_value);
@@ -686,7 +752,6 @@ static void appearance_save_cache(void)
 	g_key_file_free(key_file);
 	char *dir = appearance_cache_dir();
 	char *path = appearance_cache_path();
-	g_mutex_lock(&appearance_cache_lock);
 	if (g_mkdir_with_parents(dir, 0700) == 0)
 		g_file_set_contents(path, contents, (gssize)length, NULL);
 	g_mutex_unlock(&appearance_cache_lock);
@@ -695,44 +760,61 @@ static void appearance_save_cache(void)
 	g_free(contents);
 }
 
-static void appearance_store_change_locked(gboolean colors, jint night, jfloat contrast_value, guint32 accent)
+static void appearance_store_change_locked(gboolean colors, jint night, jfloat contrast_value, guint32 accent, guint64 generation)
 {
 	struct appearance_change *change = &appearance_pending_change;
-	change->pending = TRUE;
 	change->colors = change->colors || colors;
-	change->night = night;
-	change->contrast = contrast_value;
-	change->accent = accent;
+	if (!change->pending || generation >= change->generation) {
+		change->pending = TRUE;
+		change->night = night;
+		change->contrast = contrast_value;
+		change->accent = accent;
+		change->generation = generation;
+	}
 }
 
 /* main thread only: apply a coalesced change to Java/JNI and the GTK-backed caches */
-static void appearance_apply_change_on_main(gboolean colors, jint night, jfloat contrast_value, guint32 accent)
+static gboolean appearance_apply_change_on_main(const struct appearance_change *change)
 {
 	if (!appearance_on_main_thread())
-		return;
+		return FALSE;
+	g_mutex_lock(&appearance_state_lock);
+	gboolean superseded = change->generation < appearance_applied_generation;
+	g_mutex_unlock(&appearance_state_lock);
+	if (superseded)
+		return TRUE;
 	JNIEnv *env = get_jni_env();
-	J__ActivityThread__setNightMode(env, night, contrast_value);
+	J__ActivityThread__setNightMode(env, change->night, change->contrast);
 	if ((*env)->ExceptionCheck(env)) {
 		(*env)->ExceptionDescribe(env);
 		(*env)->ExceptionClear(env);
 	}
 	/* the dynamic colors depend on the contrast as well */
-	if (colors) {
-		J__ATLThemeOverlay__setAccentColor(env, accent);
-		if ((*env)->ExceptionCheck(env)) {
-			(*env)->ExceptionDescribe(env);
-			(*env)->ExceptionClear(env);
+	if (change->colors) {
+		g_mutex_lock(&appearance_state_lock);
+		gboolean still_current = change->generation >= appearance_applied_generation;
+		g_mutex_unlock(&appearance_state_lock);
+		if (still_current) {
+			J__ATLThemeOverlay__setAccentColor(env, change->accent);
+			if ((*env)->ExceptionCheck(env)) {
+				(*env)->ExceptionDescribe(env);
+				(*env)->ExceptionClear(env);
+			}
 		}
 	}
 	g_mutex_lock(&appearance_state_lock);
-	appearance_applied_night = night;
-	appearance_applied_contrast = contrast_value;
-	appearance_applied_accent = accent;
+	if (change->generation >= appearance_applied_generation) {
+		appearance_applied_night = change->night;
+		appearance_applied_contrast = change->contrast;
+		appearance_applied_accent = change->accent;
+		appearance_applied_generation = change->generation;
+	}
 	g_mutex_unlock(&appearance_state_lock);
 	/* Gtk settings changes invalidate cached draws through WrapperWidget; the theme overlay changes Android
 	 * resources without a GtkSettings notify, so invalidate the recorded draws here too */
 	wrapper_widget_invalidate_all_draw_caches();
 	activity_ensure_configuration();
+	return TRUE;
 }
 
 /* main thread: take and apply the latest coalesced change */
@@ -749,15 +831,27 @@ static void appearance_flush_pending_change_on_main(void)
 	change = appearance_pending_change;
 	memset(&appearance_pending_change, 0, sizeof(appearance_pending_change));
 	g_mutex_unlock(&appearance_state_lock);
-	appearance_apply_change_on_main(change.colors, change.night, change.contrast, change.accent);
+	if (appearance_apply_change_on_main(&change))
+		return;
+	/* the apply guard refused (not on main): put the change back instead of dropping it */
+	gboolean schedule = FALSE;
+	g_mutex_lock(&appearance_state_lock);
+	appearance_store_change_locked(change.colors, change.night, change.contrast, change.accent, change.generation);
+	if (!appearance_change_scheduled) {
+		appearance_change_scheduled = TRUE;
+		schedule = TRUE;
+	}
+	g_mutex_unlock(&appearance_state_lock);
+	if (schedule)
+		g_timeout_add(APPEARANCE_RETRY_TIMEOUT_MS, appearance_pending_change_idle, NULL);
 }
 
 static gboolean appearance_pending_change_idle(gpointer user_data)
 {
 	(void)user_data;
 	if (!appearance_on_main_thread()) {
-		/* a worker iterated the default context: leave the scheduled flag set and retry on an idle */
-		g_idle_add(appearance_pending_change_idle, NULL);
+		/* a worker iterated the default context: leave the scheduled flag set and retry later */
+		g_timeout_add(APPEARANCE_RETRY_TIMEOUT_MS, appearance_pending_change_idle, NULL);
 		return G_SOURCE_REMOVE;
 	}
 	/* clear the scheduled flag before applying, so a change arriving during the JNI calls schedules
@@ -776,47 +870,28 @@ static void appearance_changed(gboolean colors)
 {
 	gboolean on_main = appearance_on_main_thread();
 	gboolean schedule = FALSE;
+	struct appearance_values values;
+	guint64 generation;
 
-	g_mutex_lock(&appearance_state_lock);
+	for (;;) {
+		appearance_get_values(&values, &generation);
+		g_mutex_lock(&appearance_state_lock);
+		if (generation == appearance_state_generation)
+			break;
+		g_mutex_unlock(&appearance_state_lock);
+	}
 	if (!appearance_ready) {
 		/* applied by appearance_app_ready() once the Application exists */
 		appearance_pending = TRUE;
 		g_mutex_unlock(&appearance_state_lock);
 		return;
 	}
-	if (appearance_from_portal) {
-		jint night = color_scheme == 1 ? /*UI_MODE_NIGHT_YES*/ 0x20 : /*UI_MODE_NIGHT_NO*/ 0x10;
-		jfloat contrast_value = contrast == 1 ? 1.0f : 0.0f;
-		appearance_store_change_locked(colors, night, contrast_value, accent_color);
-		if (!on_main && !appearance_change_scheduled) {
-			appearance_change_scheduled = TRUE;
-			schedule = TRUE;
-		}
-		g_mutex_unlock(&appearance_state_lock);
-	} else {
-		g_mutex_unlock(&appearance_state_lock);
-		jint night = appearance_ui_mode_night();
-		jfloat contrast_value = appearance_contrast();
-		guint32 accent = appearance_accent_color();
-		g_mutex_lock(&appearance_state_lock);
-		if (!appearance_ready) {
-			appearance_pending = TRUE;
-			g_mutex_unlock(&appearance_state_lock);
-			return;
-		}
-		if (appearance_from_portal) {
-			/* a portal reply arrived while the GTK fallback was read */
-			night = color_scheme == 1 ? /*UI_MODE_NIGHT_YES*/ 0x20 : /*UI_MODE_NIGHT_NO*/ 0x10;
-			contrast_value = contrast == 1 ? 1.0f : 0.0f;
-			accent = accent_color;
-		}
-		appearance_store_change_locked(colors, night, contrast_value, accent);
-		if (!on_main && !appearance_change_scheduled) {
-			appearance_change_scheduled = TRUE;
-			schedule = TRUE;
-		}
-		g_mutex_unlock(&appearance_state_lock);
+	appearance_store_change_locked(colors, values.night, values.contrast, values.accent, generation);
+	if (!on_main && !appearance_change_scheduled) {
+		appearance_change_scheduled = TRUE;
+		schedule = TRUE;
 	}
+	g_mutex_unlock(&appearance_state_lock);
 	if (on_main)
 		appearance_flush_pending_change_on_main();
 	else if (schedule)
@@ -827,24 +902,32 @@ static void appearance_changed(gboolean colors)
  * reach the Java configuration. A change that arrived during startup is applied here. */
 void appearance_app_ready(void)
 {
+	gboolean on_main = appearance_on_main_thread();
+	gboolean config_update = FALSE;
 	g_mutex_lock(&appearance_state_lock);
 	appearance_ready = TRUE;
 	gboolean pending = appearance_pending;
 	appearance_pending = FALSE;
+	if (appearance_config_update_pending && on_main) {
+		appearance_config_update_pending = FALSE;
+		config_update = TRUE;
+	}
+	g_mutex_unlock(&appearance_state_lock);
+	if (config_update)
+		appearance_update_config_from_snapshot_on_main();
+	struct appearance_values values;
+	appearance_get_values(&values, NULL);
+	g_mutex_lock(&appearance_state_lock);
 	guint32 applied_night = appearance_applied_night;
 	jfloat applied_contrast = appearance_applied_contrast;
 	guint32 applied_accent = appearance_applied_accent;
 	g_mutex_unlock(&appearance_state_lock);
-	if (appearance_config_update_pending) {
-		appearance_config_update_pending = FALSE;
-		appearance_update_config_from_snapshot_on_main();
-	}
-	if (!pending)
-		return;
-	gboolean colors = appearance_contrast() != applied_contrast || appearance_accent_color() != applied_accent;
-	gboolean night_changed = appearance_ui_mode_night() != applied_night;
-	if (night_changed || colors)
-		appearance_changed(colors);
+	/* compare unconditionally, not only when reviewed pending changes: a missed notification (e.g. a
+	 * cache load or portal reply that raced a startup read) is repaired here */
+	gboolean colors = values.contrast != applied_contrast || values.accent != applied_accent;
+	gboolean night_changed = values.night != applied_night;
+	if (night_changed || colors || pending)
+		appearance_changed(colors || pending);
 }
 
 /* the SettingChanged signal of org.freedesktop.portal.Settings: (ssv), on the main context */
@@ -859,9 +942,8 @@ static void appearance_signal_cb(GDBusConnection *connection, const gchar *sende
 	g_variant_get(parameters, "(&s&sv)", &namespace, &key, &value);
 	if (!value)
 		return;
-	jint old_night = appearance_ui_mode_night();
-	jfloat old_contrast = appearance_contrast();
-	guint32 old_accent = appearance_accent_color();
+	struct appearance_values old_values;
+	appearance_get_values(&old_values, NULL);
 	if (appearance_setting(namespace, key, value)) {
 		int index = appearance_key_index(key);
 		if (index >= 0) {
@@ -869,8 +951,10 @@ static void appearance_signal_cb(GDBusConnection *connection, const gchar *sende
 			appearance_key_seq[index]++;
 			g_mutex_unlock(&appearance_state_lock);
 		}
-		gboolean night_changed = appearance_ui_mode_night() != old_night;
-		gboolean colors_changed = appearance_contrast() != old_contrast || appearance_accent_color() != old_accent;
+		struct appearance_values new_values;
+		appearance_get_values(&new_values, NULL);
+		gboolean night_changed = new_values.night != old_values.night;
+		gboolean colors_changed = new_values.contrast != old_values.contrast || new_values.accent != old_values.accent;
 		appearance_save_cache();
 		if (night_changed || colors_changed)
 			appearance_changed(colors_changed);
@@ -920,12 +1004,13 @@ static void appearance_read_all_cb(GObject *bus, GAsyncResult *result, gpointer 
 	GError *error = NULL;
 	GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(bus), result, &error);
 	if (reply) {
-		jint old_night = appearance_ui_mode_night();
-		jfloat old_contrast = appearance_contrast();
-		guint32 old_accent = appearance_accent_color();
+		struct appearance_values old_values;
+		appearance_get_values(&old_values, NULL);
 		if (appearance_read_all(reply, request)) {
-			gboolean night_changed = appearance_ui_mode_night() != old_night;
-			gboolean colors_changed = appearance_contrast() != old_contrast || appearance_accent_color() != old_accent;
+			struct appearance_values new_values;
+			appearance_get_values(&new_values, NULL);
+			gboolean night_changed = new_values.night != old_values.night;
+			gboolean colors_changed = new_values.contrast != old_values.contrast || new_values.accent != old_values.accent;
 			appearance_save_cache();
 			if (night_changed || colors_changed)
 				appearance_changed(colors_changed);
@@ -964,21 +1049,21 @@ static void appearance_pop_default_context(gboolean pushed)
 }
 
 /* Main thread: subscribe to portal changes and read the appearance. This always borrows bus: the caller (or
- * the idle source's destroy notify) keeps a reference, and a stored or retried bus gets its own reference. */
+ * the retry timeout's destroy notify) keeps a reference, and a stored or retried bus gets its own reference. */
 static gboolean appearance_connect_bus_on_main(gpointer user_data)
 {
 	GDBusConnection *bus = user_data;
 	if (!appearance_on_main_thread()) {
-		/* a worker iterated the default context: let the main loop dispatch it */
-		g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, appearance_connect_bus_on_main, g_object_ref(bus), g_object_unref);
+		/* a worker iterated the default context: let the main loop dispatch it later */
+		g_timeout_add_full(G_PRIORITY_DEFAULT, APPEARANCE_RETRY_TIMEOUT_MS, appearance_connect_bus_on_main, g_object_ref(bus), g_object_unref);
 		return G_SOURCE_REMOVE;
 	}
 	if (appearance_bus)
 		return G_SOURCE_REMOVE;
 	gboolean pushed = FALSE;
 	if (!appearance_push_default_context(&pushed)) {
-		/* the default context is owned by another thread right now: retry on an idle */
-		g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, appearance_connect_bus_on_main, g_object_ref(bus), g_object_unref);
+		/* the default context is owned by another thread right now: retry later */
+		g_timeout_add_full(G_PRIORITY_DEFAULT, APPEARANCE_RETRY_TIMEOUT_MS, appearance_connect_bus_on_main, g_object_ref(bus), g_object_unref);
 		return G_SOURCE_REMOVE;
 	}
 	appearance_bus = g_object_ref(bus);
@@ -1008,25 +1093,26 @@ static void appearance_bus_ready(GObject *source, GAsyncResult *result, gpointer
 		return;
 	}
 	/* a worker may have dispatched this on the default context; appearance_connect_bus_on_main() defers
-	 * to the main thread in that case, taking its own reference for the retried idle */
+	 * to the main thread in that case, taking its own reference for the retried timeout */
 	appearance_connect_bus_on_main(bus);
 	g_object_unref(bus);
 }
 
 /* Start the portal connection on the global default main context (NULL means the global default, not the
  * calling thread's thread-default context), so replies and signals reach the loop that GTK runs even when
- * Context's static initializer runs on a worker thread. The idle source is attached to that default context
- * from any thread and only dispatched by the main thread. */
+ * Context's static initializer runs on a worker thread. The source is attached to that default context from
+ * any thread and only dispatched by the main thread; retries use a timeout so a worker iterating the context
+ * cannot spin on an always-ready idle. */
 static gboolean appearance_start_portal(gpointer user_data)
 {
 	(void)user_data;
 	if (!appearance_on_main_thread()) {
-		g_idle_add(appearance_start_portal, NULL);
+		g_timeout_add(APPEARANCE_RETRY_TIMEOUT_MS, appearance_start_portal, NULL);
 		return G_SOURCE_REMOVE;
 	}
 	gboolean pushed = FALSE;
 	if (!appearance_push_default_context(&pushed)) {
-		g_idle_add(appearance_start_portal, NULL);
+		g_timeout_add(APPEARANCE_RETRY_TIMEOUT_MS, appearance_start_portal, NULL);
 		return G_SOURCE_REMOVE;
 	}
 	g_bus_get(G_BUS_TYPE_SESSION, NULL, appearance_bus_ready, NULL);
@@ -1037,22 +1123,32 @@ static gboolean appearance_start_portal(gpointer user_data)
 /* Apply the cached appearance at once and ask the portal asynchronously: the startup (and a portal that
  * does not answer) never waits for it, and the reply updates the app through the live-change path if the
  * desktop changed while the app was not running. The cache is loaded before the portal starts, even when
- * native_updateConfig() runs concurrently on two threads. */
+ * native_updateConfig() runs concurrently on two threads: a concurrent caller waits (bounded) on the cache
+ * loading condition rather than reading fallback values and missing the load. */
 static void appearance_init(void)
 {
 	gboolean load = FALSE;
 	gboolean start = FALSE;
 	g_mutex_lock(&appearance_state_lock);
-	if (!appearance_cache_loaded && !appearance_cache_loading) {
-		appearance_cache_loading = TRUE;
-		load = TRUE;
-	} else if (appearance_cache_loaded && !appearance_portal_started) {
+	if (!appearance_cache_loaded) {
+		if (!appearance_cache_loading) {
+			appearance_cache_loading = TRUE;
+			load = TRUE;
+		} else {
+			gint64 deadline = g_get_monotonic_time() + G_TIME_SPAN_SECOND;
+			while (appearance_cache_loading && !appearance_cache_loaded) {
+				if (!g_cond_wait_until(&appearance_state_cond, &appearance_state_lock, deadline))
+					break;
+			}
+		}
+	}
+	if (!load && appearance_cache_loaded && !appearance_portal_started) {
 		appearance_portal_started = TRUE;
 		start = TRUE;
 	}
 	g_mutex_unlock(&appearance_state_lock);
 	if (load) {
-		appearance_load_cache();
+		gboolean loaded = appearance_load_cache();
 		g_mutex_lock(&appearance_state_lock);
 		appearance_cache_loading = FALSE;
 		appearance_cache_loaded = TRUE;
@@ -1060,7 +1156,13 @@ static void appearance_init(void)
 			appearance_portal_started = TRUE;
 			start = TRUE;
 		}
+		gboolean notify = loaded && appearance_ready;
+		if (loaded && !appearance_ready)
+			appearance_pending = TRUE;
+		g_cond_broadcast(&appearance_state_cond);
 		g_mutex_unlock(&appearance_state_lock);
+		if (notify)
+			appearance_changed(TRUE);
 	}
 	if (start)
 		g_idle_add(appearance_start_portal, NULL);
@@ -1157,21 +1259,28 @@ JNIEXPORT void JNICALL Java_android_content_Context_native_1updateConfig(JNIEnv 
 	_SET_INT_FIELD(config, "navigationHidden", /*NAVIGATIONHIDDEN_YES*/ 2);
 
 	appearance_init();
-	/* read the appearance once: a portal reply racing with a static init on a worker thread is applied by
-	 * appearance_app_ready() if it changes these values after they went into the Java configuration */
-	jint night = appearance_ui_mode_night();
-	jfloat contrast_value = appearance_contrast();
-	guint32 accent = appearance_accent_color();
-	g_mutex_lock(&appearance_state_lock);
-	appearance_applied_night = night;
-	appearance_applied_contrast = contrast_value;
-	appearance_applied_accent = accent;
-	g_mutex_unlock(&appearance_state_lock);
-	_SET_INT_FIELD(config, "uiMode", (_GET_INT_FIELD(config, "uiMode") & ~/*UI_MODE_NIGHT_MASK*/ 0x30) | night);
+	/* read one consistent snapshot: night mode, contrast and accent must not mix generations. A portal
+	 * state that changes while this worker applies the values is repaired below and recorded only if its
+	 * generation is still current, so an older worker config never overwrites newer applied state. */
+	struct appearance_values values;
+	guint64 generation;
+	appearance_get_values(&values, &generation);
+	_SET_INT_FIELD(config, "uiMode", (_GET_INT_FIELD(config, "uiMode") & ~/*UI_MODE_NIGHT_MASK*/ 0x30) | values.night);
 	jclass ui_mode_manager = (*env)->FindClass(env, "android/app/UiModeManager");
-	(*env)->SetStaticFloatField(env, ui_mode_manager, _STATIC_FIELD_ID(ui_mode_manager, "sContrast", "F"), contrast_value);
+	(*env)->SetStaticFloatField(env, ui_mode_manager, _STATIC_FIELD_ID(ui_mode_manager, "sContrast", "F"), values.contrast);
 	jclass theme_overlay = (*env)->FindClass(env, "android/atl/ATLThemeOverlay");
-	_SET_STATIC_INT_FIELD(theme_overlay, "sAccentColor", accent);
+	_SET_STATIC_INT_FIELD(theme_overlay, "sAccentColor", values.accent);
+	g_mutex_lock(&appearance_state_lock);
+	gboolean stale = generation != appearance_state_generation || generation < appearance_applied_generation;
+	if (!stale) {
+		appearance_applied_night = values.night;
+		appearance_applied_contrast = values.contrast;
+		appearance_applied_accent = values.accent;
+		appearance_applied_generation = generation;
+	}
+	g_mutex_unlock(&appearance_state_lock);
+	if (stale)
+		appearance_changed(TRUE);
 }
 
 /* Main thread only (GTK window/display). */
