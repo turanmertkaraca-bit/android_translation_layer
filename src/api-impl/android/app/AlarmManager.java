@@ -6,6 +6,7 @@ import android.os.Looper;
 import android.os.Parcelable;
 import android.os.SystemClock;
 import android.text.format.DateUtils;
+import android.util.Log;
 import android.util.Slog;
 import java.util.HashMap;
 
@@ -58,14 +59,16 @@ public class AlarmManager {
 	}
 
 	public void setRepeating(int type, long triggerTime, long interval, PendingIntent operation) {
-		Slog.d(TAG, "setRepeating(" + type + ", " + triggerTime + ", " + interval + ", " + operation + ") called");
+		if (Log.isLoggable(TAG, Log.DEBUG))
+			Slog.d(TAG, "setRepeating(" + type + ", " + triggerTime + ", " + interval + ", " + operation + ") called");
 		setInexactRepeating(type, triggerTime, interval, operation);
 	}
 
 	/* AOSP AlarmManager.cancel(): a null PendingIntent throws (target SDK N and later), else the
 	 * alarm of that PendingIntent is removed */
 	public void cancel(PendingIntent operation) {
-		Slog.d(TAG, "cancel(" + operation + ") called");
+		if (Log.isLoggable(TAG, Log.DEBUG))
+			Slog.d(TAG, "cancel(" + operation + ") called");
 		if (operation == null)
 			throw new NullPointerException("cancel() called with a null PendingIntent");
 		boolean changed = false;
@@ -83,7 +86,8 @@ public class AlarmManager {
 
 	/* AOSP AlarmManager.cancel(OnAlarmListener): null throws, an unknown listener is only logged */
 	public void cancel(OnAlarmListener listener) {
-		Slog.d(TAG, "cancel(" + listener + ") called");
+		if (Log.isLoggable(TAG, Log.DEBUG))
+			Slog.d(TAG, "cancel(" + listener + ") called");
 		if (listener == null)
 			throw new NullPointerException("cancel() called with a null OnAlarmListener");
 		boolean changed;
@@ -159,20 +163,23 @@ public class AlarmManager {
 
 	/* AOSP set(int, long, String, OnAlarmListener, Handler): tag only names the alarm in dumpsys */
 	public void set(int type, long triggerAtMillis, String tag, OnAlarmListener listener, Handler targetHandler) {
-		Slog.d(TAG, "set(" + type + ", " + triggerAtMillis + ", " + tag + ", " + listener + ") called");
+		if (Log.isLoggable(TAG, Log.DEBUG))
+			Slog.d(TAG, "set(" + type + ", " + triggerAtMillis + ", " + tag + ", " + listener + ") called");
 		scheduleListener(type, triggerAtMillis, listener, targetHandler);
 	}
 
 	/* AOSP setExact(int, long, String, OnAlarmListener, Handler) */
 	public void setExact(int type, long triggerAtMillis, String tag, OnAlarmListener listener, Handler targetHandler) {
-		Slog.d(TAG, "setExact(" + type + ", " + triggerAtMillis + ", " + tag + ", " + listener + ") called");
+		if (Log.isLoggable(TAG, Log.DEBUG))
+			Slog.d(TAG, "setExact(" + type + ", " + triggerAtMillis + ", " + tag + ", " + listener + ") called");
 		scheduleListener(type, triggerAtMillis, listener, targetHandler);
 	}
 
 	/* AOSP setWindow(int, long, long, String, OnAlarmListener, Handler): the window start is the earliest delivery,
 	 * taken here as for the PendingIntent variant */
 	public void setWindow(int type, long windowStartMillis, long windowLengthMillis, String tag, OnAlarmListener listener, Handler targetHandler) {
-		Slog.d(TAG, "setWindow(" + type + ", " + windowStartMillis + ", " + windowLengthMillis + ", " + tag + ", " + listener + ") called");
+		if (Log.isLoggable(TAG, Log.DEBUG))
+			Slog.d(TAG, "setWindow(" + type + ", " + windowStartMillis + ", " + windowLengthMillis + ", " + tag + ", " + listener + ") called");
 		scheduleListener(type, windowStartMillis, listener, targetHandler);
 	}
 
@@ -181,7 +188,8 @@ public class AlarmManager {
 	public void setWindow(int type, long windowStartMillis, long windowLengthMillis, String tag, java.util.concurrent.Executor executor, OnAlarmListener listener) {
 		if (executor == null)
 			throw new NullPointerException("executor cannot be null");
-		Slog.d(TAG, "setWindow(" + type + ", " + windowStartMillis + ", " + windowLengthMillis + ", " + tag + ", " + listener + ") called");
+		if (Log.isLoggable(TAG, Log.DEBUG))
+			Slog.d(TAG, "setWindow(" + type + ", " + windowStartMillis + ", " + windowLengthMillis + ", " + tag + ", " + listener + ") called");
 		scheduleListener(type, windowStartMillis, listener, null, executor);
 	}
 
@@ -202,13 +210,17 @@ public class AlarmManager {
 	}
 
 	public void setInexactRepeating(int type, long triggerTime, long interval, PendingIntent operation) {
-		Slog.d(TAG, "setInexactRepeating(" + type + ", " + triggerTime + ", " + interval + ", " + operation + ") called");
+		boolean debug = Log.isLoggable(TAG, Log.DEBUG);
+		if (debug)
+			Slog.d(TAG, "setInexactRepeating(" + type + ", " + triggerTime + ", " + interval + ", " + operation + ") called");
 		long delay = triggerTime - ((type == 2 || type == 3) ? SystemClock.elapsedRealtime() : System.currentTimeMillis());
-		Slog.d(TAG, "setInexactRepeating() delay: " + DateUtils.formatElapsedTime(delay) + " interval: " + DateUtils.formatElapsedTime(interval));
+		if (debug)
+			Slog.d(TAG, "setInexactRepeating() delay: " + DateUtils.formatElapsedTime(delay) + " interval: " + DateUtils.formatElapsedTime(interval));
 		schedule(operation, new Runnable() {
 			@Override
 			public void run() {
-				Slog.d(TAG, "delivering repeating alarm: " + operation);
+				if (Log.isLoggable(TAG, Log.DEBUG))
+					Slog.d(TAG, "delivering repeating alarm: " + operation);
 				operation.send();
 				sHandler.postDelayed(this, interval);
 			}
@@ -216,14 +228,18 @@ public class AlarmManager {
 	}
 
 	public void setExact(int type, long triggerTime, PendingIntent operation) {
-		Slog.d(TAG, "setExact(" + type + ", " + triggerTime + ", " + operation + ") called");
+		boolean debug = Log.isLoggable(TAG, Log.DEBUG);
+		if (debug)
+			Slog.d(TAG, "setExact(" + type + ", " + triggerTime + ", " + operation + ") called");
 		long delay = triggerTime - ((type == 2 || type == 3) ? SystemClock.elapsedRealtime() : System.currentTimeMillis());
-		Slog.d(TAG, "setExact() delay: " + DateUtils.formatElapsedTime(delay));
+		if (debug)
+			Slog.d(TAG, "setExact() delay: " + DateUtils.formatElapsedTime(delay));
 		schedule(operation, new Runnable() {
 			@Override
 			public void run() {
 				delivered(operation, this);
-				Slog.d(TAG, "delivering alarm: " + operation);
+				if (Log.isLoggable(TAG, Log.DEBUG))
+					Slog.d(TAG, "delivering alarm: " + operation);
 				operation.send();
 			}
 		}, delay);

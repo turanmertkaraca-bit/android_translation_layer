@@ -329,7 +329,8 @@ public class Drawable {
 
 	/* Copyright (C) 2006 The Android Open Source Project */
 	PorterDuffColorFilter updateTintFilter(PorterDuffColorFilter tintFilter, ColorStateList tint, PorterDuff.Mode tintMode) {
-		android.util.Log.d("Drawable", "updateTintFilter(" + tintFilter + ", " + tint + ", " + tintMode + ")");
+		if (android.util.Log.isLoggable("Drawable", android.util.Log.DEBUG))
+			android.util.Log.d("Drawable", "updateTintFilter(" + tintFilter + ", " + tint + ", " + tintMode + ")");
 		if (tint == null || tintMode == null) {
 			return null;
 		}

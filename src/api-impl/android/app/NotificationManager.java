@@ -123,7 +123,8 @@ public class NotificationManager {
 			return;
 		}
 
-		android.util.Log.d("NotificationManager", "notify(" + tag + ", " + id + ", " + notification + ") called");
+		if (android.util.Log.isLoggable("NotificationManager", android.util.Log.DEBUG))
+			android.util.Log.d("NotificationManager", "notify(" + tag + ", " + id + ", " + notification + ") called");
 		int priority = desktopPriority(notification);
 		if (priority < 0)
 			return;

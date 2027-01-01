@@ -1389,7 +1389,7 @@ public class PackageParser {
 				pkg.requestedPermissionsRequired.add(Boolean.TRUE);
 			}
 		}
-		if (implicitPerms != null) {
+		if (implicitPerms != null && Log.isLoggable(TAG, Log.DEBUG)) {
 			Slog.d(TAG, implicitPerms.toString());
 		}
 

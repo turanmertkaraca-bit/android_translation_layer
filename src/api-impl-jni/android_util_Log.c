@@ -81,7 +81,9 @@ JNIEXPORT jboolean JNICALL Java_android_util_Log_native_1is_1loggable(JNIEnv *en
 	const char *tag = NULL;
 	if (tag_jstr)
 		tag = (*env)->GetStringUTFChars(env, tag_jstr, NULL);
-	jboolean res = _android_log_is_loggable(priority, tag, ANDROID_LOG_DEFAULT);
+	/* INFO is Android's default minimum; this is only the fallback before host liblog has opened
+	 * its fake log device, after which it uses the ANDROID_LOG_TAGS state itself. */
+	jboolean res = _android_log_is_loggable(priority, tag, ANDROID_LOG_INFO);
 	if (tag_jstr)
 		(*env)->ReleaseStringUTFChars(env, tag_jstr, tag);
 	return res;

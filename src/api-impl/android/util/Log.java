@@ -102,6 +102,122 @@ public final class Log {
 		}
 	};
 
+	/* returned for a line dropped before reaching liblog (-EPERM, as __android_log_buf_write) */
+	static final int LOG_DROPPED = -1;
+
+	/* the priority ANDROID_LOG_DEFAULT and ANDROID_LOG_SILENT of android/log.h */
+	private static final int PRIORITY_DEFAULT = 1;
+	private static final int PRIORITY_SILENT = 8;
+
+	/* Per-process ANDROID_LOG_TAGS filter, parsed once from the environment like liblog's
+	 * fake_log_device.c. liblog starts with a global minimum of INFO; whitespace-separated entries
+	 * of the form tag:level (or just tag, defaulting to VERBOSE; "*" is the global entry,
+	 * defaulting to DEBUG) override it for one exact tag. Reading this in Java keeps Log.isLoggable()
+	 * and the log methods from crossing JNI for filtered lines, and lets hot paths guard building
+	 * arguments. ANDROID_LOG_TAGS is read at process start and does not change at runtime; the
+	 * parsed configuration is immutable and published by class initialization. */
+	private static final class LogConfig {
+		static final int globalMinPriority;
+		static final String[] tagNames;
+		static final int[] tagMinPriorities;
+		static final int tagCount;
+
+		static {
+			int global = INFO;
+			String[] names = new String[16];
+			int[] priorities = new int[16];
+			int count = 0;
+
+			String env = null;
+			try {
+				env = System.getenv("ANDROID_LOG_TAGS");
+			} catch (SecurityException e) {
+				// leave the default INFO level
+			}
+			if (env != null) {
+				int pos = 0;
+				int len = env.length();
+				parse:
+				while (pos < len) {
+					while (pos < len && isSpace(env.charAt(pos)))
+						pos++;
+					int start = pos;
+					while (pos < len && !isSpace(env.charAt(pos)) && env.charAt(pos) != ':'
+					       && pos - start < 64)
+						pos++;
+					if (pos - start >= 64) // liblog aborts parsing on a tag too long
+						break parse;
+					String name = env.substring(start, pos);
+					int minPrio = VERBOSE;
+					if (name.equals("*")) {
+						minPrio = DEBUG;
+						name = "";
+					}
+					if (pos < len && env.charAt(pos) == ':') {
+						pos++;
+						if (pos < len) {
+							char c = env.charAt(pos);
+							if (c >= '0' && c <= '9') {
+								if (c >= '0' + PRIORITY_SILENT)
+									minPrio = VERBOSE;
+								else
+									minPrio = c; // fake_log_device subtracts '\0', keeping the digit's value
+							} else {
+								switch (c) {
+								case 'v': minPrio = VERBOSE; break;
+								case 'd': minPrio = DEBUG; break;
+								case 'i': minPrio = INFO; break;
+								case 'w': minPrio = WARN; break;
+								case 'e': minPrio = ERROR; break;
+								case 'f': minPrio = ASSERT; break;
+								case 's': minPrio = PRIORITY_SILENT; break;
+								default: minPrio = PRIORITY_DEFAULT; break;
+								}
+							}
+						} else {
+							minPrio = PRIORITY_DEFAULT;
+						}
+						pos++;
+						if (pos < len && !isSpace(env.charAt(pos)))
+							break parse; // garbage after the level: keep the entries parsed so far
+					}
+					if (name.isEmpty()) {
+						global = minPrio;
+					} else if (count < names.length) {
+						names[count] = name;
+						priorities[count] = minPrio;
+						count++;
+					}
+				}
+			}
+
+			globalMinPriority = global;
+			tagNames = names;
+			tagMinPriorities = priorities;
+			tagCount = count;
+		}
+
+		private static boolean isSpace(char c) {
+			return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\u000b';
+		}
+
+		static int minPriority(String tag) {
+			if (tag != null) {
+				for (int i = 0; i < tagCount; i++) {
+					if (tag.equals(tagNames[i]))
+						return tagMinPriorities[i];
+				}
+			}
+			return globalMinPriority;
+		}
+	}
+
+	static int printlnChecked(int bufID, int priority, String tag, String msg) {
+		if (priority < LogConfig.minPriority(tag))
+			return LOG_DROPPED;
+		return println_native(bufID, priority, tag, msg);
+	}
+
 	private Log() {
 	}
 
@@ -112,7 +228,7 @@ public final class Log {
 	 * @param msg The message you would like logged.
 	 */
 	public static int v(String tag, String msg) {
-		return println_native(LOG_ID_MAIN, VERBOSE, tag, msg);
+		return printlnChecked(LOG_ID_MAIN, VERBOSE, tag, msg);
 	}
 
 	/**
@@ -123,6 +239,8 @@ public final class Log {
 	 * @param tr An exception to log
 	 */
 	public static int v(String tag, String msg, Throwable tr) {
+		if (VERBOSE < LogConfig.minPriority(tag))
+			return LOG_DROPPED;
 		return println_native(LOG_ID_MAIN, VERBOSE, tag, msg + '\n' + getStackTraceString(tr));
 	}
 
@@ -133,7 +251,7 @@ public final class Log {
 	 * @param msg The message you would like logged.
 	 */
 	public static int d(String tag, String msg) {
-		return println_native(LOG_ID_MAIN, DEBUG, tag, msg);
+		return printlnChecked(LOG_ID_MAIN, DEBUG, tag, msg);
 	}
 
 	/**
@@ -144,6 +262,8 @@ public final class Log {
 	 * @param tr An exception to log
 	 */
 	public static int d(String tag, String msg, Throwable tr) {
+		if (DEBUG < LogConfig.minPriority(tag))
+			return LOG_DROPPED;
 		return println_native(LOG_ID_MAIN, DEBUG, tag, msg + '\n' + getStackTraceString(tr));
 	}
 
@@ -154,7 +274,7 @@ public final class Log {
 	 * @param msg The message you would like logged.
 	 */
 	public static int i(String tag, String msg) {
-		return println_native(LOG_ID_MAIN, INFO, tag, msg);
+		return printlnChecked(LOG_ID_MAIN, INFO, tag, msg);
 	}
 
 	/**
@@ -165,6 +285,8 @@ public final class Log {
 	 * @param tr An exception to log
 	 */
 	public static int i(String tag, String msg, Throwable tr) {
+		if (INFO < LogConfig.minPriority(tag))
+			return LOG_DROPPED;
 		return println_native(LOG_ID_MAIN, INFO, tag, msg + '\n' + getStackTraceString(tr));
 	}
 
@@ -175,7 +297,7 @@ public final class Log {
 	 * @param msg The message you would like logged.
 	 */
 	public static int w(String tag, String msg) {
-		return println_native(LOG_ID_MAIN, WARN, tag, msg);
+		return printlnChecked(LOG_ID_MAIN, WARN, tag, msg);
 	}
 
 	/**
@@ -186,6 +308,8 @@ public final class Log {
 	 * @param tr An exception to log
 	 */
 	public static int w(String tag, String msg, Throwable tr) {
+		if (WARN < LogConfig.minPriority(tag))
+			return LOG_DROPPED;
 		return println_native(LOG_ID_MAIN, WARN, tag, msg + '\n' + getStackTraceString(tr));
 	}
 
@@ -208,7 +332,7 @@ public final class Log {
 	 * @throws IllegalArgumentException is thrown if the tag.length() > 23.
 	 */
 	public static boolean isLoggable(String tag, int level) {
-		return native_is_loggable(level, tag);
+		return level >= LogConfig.minPriority(tag);
 	}
 
 	/*
@@ -218,6 +342,8 @@ public final class Log {
 	 * @param tr An exception to log
 	 */
 	public static int w(String tag, Throwable tr) {
+		if (WARN < LogConfig.minPriority(tag))
+			return LOG_DROPPED;
 		return println_native(LOG_ID_MAIN, WARN, tag, getStackTraceString(tr));
 	}
 
@@ -228,7 +354,7 @@ public final class Log {
 	 * @param msg The message you would like logged.
 	 */
 	public static int e(String tag, String msg) {
-		return println_native(LOG_ID_MAIN, ERROR, tag, msg);
+		return printlnChecked(LOG_ID_MAIN, ERROR, tag, msg);
 	}
 
 	/**
@@ -239,6 +365,8 @@ public final class Log {
 	 * @param tr An exception to log
 	 */
 	public static int e(String tag, String msg, Throwable tr) {
+		if (ERROR < LogConfig.minPriority(tag))
+			return LOG_DROPPED;
 		return println_native(LOG_ID_MAIN, ERROR, tag, msg + '\n' + getStackTraceString(tr));
 	}
 
@@ -287,7 +415,8 @@ public final class Log {
 
 	static int wtf(int logId, String tag, String msg, Throwable tr, boolean localStack) {
 		TerribleFailure what = new TerribleFailure(msg, tr);
-		int bytes = println_native(logId, ASSERT, tag, msg + '\n' + getStackTraceString(localStack ? what : tr));
+		int bytes = ASSERT < LogConfig.minPriority(tag) ? LOG_DROPPED
+		    : println_native(logId, ASSERT, tag, msg + '\n' + getStackTraceString(localStack ? what : tr));
 		sWtfHandler.onTerribleFailure(tag, what);
 		return bytes;
 	}
@@ -343,7 +472,7 @@ public final class Log {
 	 * @return The number of bytes written.
 	 */
 	public static int println(int priority, String tag, String msg) {
-		return println_native(LOG_ID_MAIN, priority, tag, msg);
+		return printlnChecked(LOG_ID_MAIN, priority, tag, msg);
 	}
 
 	/**
