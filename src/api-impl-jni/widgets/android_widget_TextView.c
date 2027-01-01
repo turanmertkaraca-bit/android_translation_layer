@@ -27,6 +27,7 @@ static void apply_label_attributes(GtkLabel *label, PangoAttrList *attrs)
 	if (old_attrs == attrs || (old_attrs && pango_attr_list_equal(old_attrs, attrs)))
 		return;
 	gtk_label_set_attributes(label, attrs);
+	wrapper_widget_invalidate_draw_cache_for_widget(GTK_WIDGET(label));
 }
 
 /* links in the markup stand for the ClickableSpans of the text, the TextView handles them */
@@ -95,6 +96,7 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setTextColor(JNIEnv 
 			gtk_style_context_remove_provider(style_context, GTK_STYLE_PROVIDER(old_provider));
 		gtk_style_context_add_provider(style_context, GTK_STYLE_PROVIDER(css_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
 		g_object_set_data(G_OBJECT(widget), "color_style_provider", css_provider);
+		wrapper_widget_invalidate_draw_cache_for_widget(widget);
 	}
 	g_object_set_data(G_OBJECT(widget), "text_color", GINT_TO_POINTER(color));
 }
@@ -114,6 +116,7 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setTypeface(JNIEnv *
 		g_object_set_data_full(G_OBJECT(widget), "typeface_family", NULL, g_free);
 		g_object_set_data(G_OBJECT(widget), "typeface_weight", NULL);
 		g_object_set_data(G_OBJECT(widget), "typeface_italic", NULL);
+		wrapper_widget_invalidate_draw_cache_for_widget(widget);
 		return;
 	}
 
@@ -151,6 +154,7 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setTypeface(JNIEnv *
 			gtk_style_context_remove_provider(style_context, GTK_STYLE_PROVIDER(old_provider));
 		gtk_style_context_add_provider(style_context, GTK_STYLE_PROVIDER(css_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
 		g_object_set_data(G_OBJECT(widget), "typeface_style_provider", css_provider);
+		wrapper_widget_invalidate_draw_cache_for_widget(widget);
 	}
 	g_object_set_data_full(G_OBJECT(widget), "typeface_family", cached_family_copy, g_free);
 	g_object_set_data(G_OBJECT(widget), "typeface_weight", GINT_TO_POINTER(weight));
@@ -202,8 +206,10 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setWrap(JNIEnv *env,
 	if (!GTK_IS_BOX(box)) // EditText (GtkText) and Button have widgets of their own
 		return;
 	GtkLabel *label = box_get_label(env, box);
-	if (label)
+	if (label) {
 		gtk_label_set_wrap(label, wrap);
+		wrapper_widget_invalidate_draw_cache_for_widget(GTK_WIDGET(label));
+	}
 }
 
 JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setLines(JNIEnv *env, jobject this, jint lines, jint ellipsize_mode)
@@ -213,6 +219,7 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setLines(JNIEnv *env
 		return;
 	gtk_label_set_lines(label, lines);
 	gtk_label_set_ellipsize(label, ellipsize_mode);
+	wrapper_widget_invalidate_draw_cache_for_widget(GTK_WIDGET(label));
 }
 
 JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setAlignment(JNIEnv *env, jobject this, jfloat xalign, jfloat yalign)
@@ -225,6 +232,7 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setAlignment(JNIEnv 
 	gtk_label_set_xalign(label, xalign);
 	gtk_label_set_yalign(label, yalign);
 	gtk_label_set_justify(label, xalign == 0.5f ? GTK_JUSTIFY_CENTER : xalign == 1.f ? GTK_JUSTIFY_RIGHT : GTK_JUSTIFY_LEFT);
+	wrapper_widget_invalidate_draw_cache_for_widget(GTK_WIDGET(label));
 }
 
 /* AOSP's TextView includes the font padding by default (includeFontPadding): its first line starts
@@ -278,6 +286,7 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setFontPadding(JNIEn
 	gtk_style_context_add_provider(style_context, GTK_STYLE_PROVIDER(css_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
 #pragma GCC diagnostic pop
 	g_object_set_data(G_OBJECT(label), "font_padding_style_provider", css_provider);
+	wrapper_widget_invalidate_draw_cache_for_widget(GTK_WIDGET(label));
 }
 
 /* the letter spacing of the label in pixels (TextView.setLetterSpacing() in ems times the text size); the label of a
@@ -356,6 +365,7 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setMarkup(JNIEnv *en
 	char *markup = atl_jstring_to_utf8(env, markup_jstr);
 	gtk_label_set_markup(label, markup ?: "");
 	g_free(markup);
+	wrapper_widget_invalidate_draw_cache_for_widget(GTK_WIDGET(label));
 
 	PangoAttrList *old_attrs = gtk_label_get_attributes(label);
 	PangoAttrList *pango_attrs = pango_attr_list_new();
@@ -421,8 +431,10 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setCompoundDrawableP
 	GtkWidget *box = GTK_WIDGET(_PTR(widget_ptr));
 	if (GTK_IS_BUTTON(box)) // a Button has the box of text and drawable in a GtkButton
 		box = gtk_button_get_child(GTK_BUTTON(box));
-	if (GTK_IS_BOX(box))
+	if (GTK_IS_BOX(box)) {
 		gtk_box_set_spacing(GTK_BOX(box), pad);
+		wrapper_widget_invalidate_draw_cache_for_widget(box);
+	}
 }
 
 /* A compound drawable, drawn as AOSP's TextView.onDraw() does: it takes the size of the drawable's bounds
@@ -524,6 +536,7 @@ static void atl_compound_drawable_init(AtlCompoundDrawable *self)
 
 static void invalidate_contents_cb(GdkPaintable *paintable, GtkWidget *widget)
 {
+	wrapper_widget_invalidate_draw_cache_for_widget(widget);
 	gtk_widget_queue_draw(widget);
 }
 
@@ -567,6 +580,7 @@ static void box_set_compound_drawable(GtkWidget *box, gboolean first, jobject dr
 	compound_drawable_set(ATL_COMPOUND_DRAWABLE(child), drawable);
 	atl_safe_gtk_widget_set_visible(child, drawable != NULL);
 	atl_safe_gtk_widget_queue_resize(child);
+	wrapper_widget_invalidate_draw_cache_for_widget(child);
 }
 
 /* the box holds the label with at most one drawable before and one after it: left and right side by side,
@@ -594,4 +608,5 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setSelectable(JNIEnv
 	if (!label)
 		return;
 	gtk_label_set_selectable(label, selectable);
+	wrapper_widget_invalidate_draw_cache_for_widget(GTK_WIDGET(label));
 }

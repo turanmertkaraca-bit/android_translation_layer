@@ -300,6 +300,8 @@ static void apply_label_content(GtkLabel *label, const char *text, gboolean mark
 		gtk_label_set_markup(label, text);
 	else
 		gtk_label_set_text(label, text);
+	/* the label is snapshotted by its view or an ancestor view's custom draw */
+	wrapper_widget_invalidate_draw_cache_for_widget(GTK_WIDGET(label));
 }
 
 struct pending_label_content {

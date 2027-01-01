@@ -1,5 +1,7 @@
 #include <gtk/gtk.h>
 #include <math.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "../defines.h"
 #include "../util.h"
@@ -52,6 +54,142 @@ static void ensure_canvas_snapshot_fields(JNIEnv *env, jobject canvas)
 	snapshot_fields.canvas_drew_render_node = (*env)->GetFieldID(env, snapshot_fields.canvas_class, "drew_render_node", "Z");
 	snapshot_fields.canvas_defer_render_nodes = (*env)->GetFieldID(env, snapshot_fields.canvas_class, "defer_render_nodes", "Z");
 	snapshot_fields.canvas_deferred_children = (*env)->GetFieldID(env, snapshot_fields.canvas_class, "deferred_children", "Landroid/view/RenderNode;");
+}
+
+/* ATL_DISABLE_CUSTOM_DRAW_CACHE=1 bypasses the recorded draw cache for debugging and A/B comparison */
+static gboolean custom_draw_cache_disabled(void)
+{
+	static int disabled = -1;
+	if (disabled < 0) {
+		const char *value = getenv("ATL_DISABLE_CUSTOM_DRAW_CACHE");
+		disabled = value && *value && strcmp(value, "0") != 0;
+	}
+	return disabled;
+}
+
+static void clear_wrapper_draw_cache(WrapperWidget *wrapper)
+{
+	if (wrapper->cached_draw_node) {
+		gsk_render_node_unref(wrapper->cached_draw_node);
+		wrapper->cached_draw_node = NULL;
+	}
+	wrapper->cached_draw_valid = FALSE;
+	wrapper->draw_cache_generation++;
+}
+
+void wrapper_widget_invalidate_draw_cache(WrapperWidget *wrapper)
+{
+	if (!wrapper)
+		return;
+	for (GtkWidget *widget = GTK_WIDGET(wrapper); widget; widget = gtk_widget_get_parent(widget)) {
+		if (WRAPPER_IS_WIDGET(widget))
+			clear_wrapper_draw_cache(WRAPPER_WIDGET(widget));
+	}
+}
+
+void wrapper_widget_invalidate_ancestor_draw_caches(WrapperWidget *wrapper)
+{
+	if (!wrapper)
+		return;
+	for (GtkWidget *widget = gtk_widget_get_parent(GTK_WIDGET(wrapper)); widget; widget = gtk_widget_get_parent(widget)) {
+		if (WRAPPER_IS_WIDGET(widget))
+			clear_wrapper_draw_cache(WRAPPER_WIDGET(widget));
+	}
+}
+
+void wrapper_widget_invalidate_draw_cache_for_widget(GtkWidget *widget)
+{
+	if (!widget)
+		return;
+	for (; widget; widget = gtk_widget_get_parent(widget)) {
+		if (WRAPPER_IS_WIDGET(widget)) {
+			wrapper_widget_invalidate_draw_cache(WRAPPER_WIDGET(widget));
+			return;
+		}
+	}
+}
+
+/* GTK paints hover/focus/pressed/checked states and hides/shows child widgets by itself, without going through
+ * the Android view: a wrapper recorded around such a child has to be invalidated when the child's state changes. */
+static void widget_state_flags_changed(GtkWidget *widget, GtkStateFlags flags, gpointer user_data)
+{
+	(void)flags;
+	(void)user_data;
+	wrapper_widget_invalidate_draw_cache_for_widget(widget);
+}
+
+static void widget_visual_property_changed(GObject *object, GParamSpec *pspec, gpointer user_data)
+{
+	(void)pspec;
+	(void)user_data;
+	if (GTK_IS_WIDGET(object))
+		wrapper_widget_invalidate_draw_cache_for_widget(GTK_WIDGET(object));
+}
+
+static void connect_widget_cache_hooks(GtkWidget *widget)
+{
+	/* a child WrapperWidget has its own hooks, which invalidate it and its ancestors (including this wrapper) */
+	if (WRAPPER_IS_WIDGET(widget))
+		return;
+	if (!g_object_get_data(G_OBJECT(widget), "atl-draw-cache-hook")) {
+		g_signal_connect(widget, "state-flags-changed", G_CALLBACK(widget_state_flags_changed), NULL);
+		g_signal_connect(widget, "notify::visible", G_CALLBACK(widget_visual_property_changed), NULL);
+		g_signal_connect(widget, "notify::opacity", G_CALLBACK(widget_visual_property_changed), NULL);
+		g_object_set_data(G_OBJECT(widget), "atl-draw-cache-hook", GINT_TO_POINTER(1));
+	}
+	for (GtkWidget *child = gtk_widget_get_first_child(widget); child; child = gtk_widget_get_next_sibling(child))
+		connect_widget_cache_hooks(child);
+}
+
+static void connect_wrapper_cache_hooks(GtkWidget *wrapper)
+{
+	for (GtkWidget *child = gtk_widget_get_first_child(wrapper); child; child = gtk_widget_get_next_sibling(child))
+		connect_widget_cache_hooks(child);
+}
+
+/* Widgets that redraw or animate themselves from GTK (text cursor, switches, native scrolling, web content, ...)
+ * without an Android invalidation: a wrapper containing one is not cached, nor is any ancestor wrappers that
+ * would record its output. */
+static gboolean widget_is_volatile(GtkWidget *widget)
+{
+	if (GTK_IS_TEXT(widget) || GTK_IS_SWITCH(widget) || GTK_IS_CHECK_BUTTON(widget) || GTK_IS_DROP_DOWN(widget)
+	    || GTK_IS_CALENDAR(widget) || GTK_IS_SCROLLED_WINDOW(widget) || GTK_IS_SPINNER(widget) || GTK_IS_SPIN_BUTTON(widget))
+		return TRUE;
+	const char *type_name = G_OBJECT_TYPE_NAME(widget);
+	return type_name && (g_str_has_prefix(type_name, "GtkGraphicsOffload") || g_str_has_prefix(type_name, "WebKit")
+	                     || g_str_has_prefix(type_name, "GtkGLArea") || g_str_has_prefix(type_name, "GtkVideo"));
+}
+
+static gboolean widget_subtree_is_volatile(GtkWidget *widget)
+{
+	if (widget_is_volatile(widget))
+		return TRUE;
+	for (GtkWidget *child = gtk_widget_get_first_child(widget); child; child = gtk_widget_get_next_sibling(child))
+		if (widget_subtree_is_volatile(child))
+			return TRUE;
+	return FALSE;
+}
+
+static gboolean wrapper_has_volatile_descendant(WrapperWidget *wrapper)
+{
+	return wrapper->child && widget_subtree_is_volatile(wrapper->child);
+}
+
+/* a background paintable (a drawable, a texture, ...) whose contents are invalidated repaints its GtkPicture:
+ * a wrapper whose cached draw recorded it must be invalidated too, also when the drawable has no view callback */
+static void background_paintable_invalidated_cb(GdkPaintable *paintable, gpointer user_data)
+{
+	(void)paintable;
+	wrapper_widget_invalidate_draw_cache(WRAPPER_WIDGET(user_data));
+}
+
+static void disconnect_background_paintable_handler(WrapperWidget *wrapper)
+{
+	if (!wrapper->background || !GTK_IS_PICTURE(wrapper->background))
+		return;
+	GdkPaintable *paintable = gtk_picture_get_paintable(GTK_PICTURE(wrapper->background));
+	if (paintable)
+		g_signal_handlers_disconnect_by_func(paintable, G_CALLBACK(background_paintable_invalidated_cb), wrapper);
 }
 
 typedef enum { ATL_ID = 1,
@@ -150,7 +288,10 @@ static void wrapper_widget_init(WrapperWidget *wrapper_widget)
 static void wrapper_widget_dispose(GObject *wrapper_widget)
 {
 	GtkWidget *widget = GTK_WIDGET(wrapper_widget);
+	disconnect_background_paintable_handler(WRAPPER_WIDGET(wrapper_widget));
 	g_clear_pointer(&WRAPPER_WIDGET(wrapper_widget)->outline_clip_path, gsk_path_unref);
+	g_clear_pointer(&WRAPPER_WIDGET(wrapper_widget)->cached_draw_node, gsk_render_node_unref);
+	WRAPPER_WIDGET(wrapper_widget)->cached_draw_valid = FALSE;
 	GtkWidget *child = gtk_widget_get_first_child(widget);
 	while (child) {
 		GtkWidget *_child = gtk_widget_get_next_sibling(child);
@@ -158,6 +299,7 @@ static void wrapper_widget_dispose(GObject *wrapper_widget)
 		child = _child;
 	}
 	WrapperWidget *wrapper = WRAPPER_WIDGET(wrapper_widget);
+	wrapper->background = NULL;
 	if (wrapper->jvm) {
 		JNIEnv *env;
 		(*wrapper->jvm)->GetEnv(wrapper->jvm, (void **)&env, JNI_VERSION_1_6);
@@ -208,12 +350,24 @@ void wrapper_widget_measure(GtkWidget *widget, GtkOrientation orientation, int f
 void wrapper_widget_allocate(GtkWidget *widget, int width, int height, int baseline)
 {
 	WrapperWidget *wrapper = WRAPPER_WIDGET(widget);
+	gboolean had_allocation = wrapper->gtk_allocated;
 	wrapper->gtk_allocated = TRUE;
 	atl_layout_phase_depth++;
 	if (!width && !height) {
 		width = wrapper->real_width;
 		height = wrapper->real_height;
 	}
+	GtkWidget *parent_widget = gtk_widget_get_parent(widget);
+	gboolean allocation_size_changed = had_allocation && (wrapper->gtk_allocated_width != width || wrapper->gtk_allocated_height != height);
+	wrapper->gtk_allocated_width = width;
+	wrapper->gtk_allocated_height = height;
+	/* A new position or transform of the widget is applied by GTK around its snapshot: the content cache stays
+	 * valid, but the ancestors recorded this wrapper's old position in their snapshot. A size change changes what
+	 * the view draws. */
+	if (allocation_size_changed || wrapper->have_custom_computeScroll)
+		wrapper_widget_invalidate_draw_cache(wrapper);
+	else if (parent_widget)
+		wrapper_widget_invalidate_ancestor_draw_caches(wrapper);
 	GtkAllocation allocation = {
 		.x = 0,
 		.y = 0,
@@ -404,6 +558,8 @@ void wrapper_widget_set_shadow(WrapperWidget *wrapper, graphene_rect_t *rect, fl
 	wrapper->shadow_radius = radius;
 	wrapper->shadow_z = z;
 	wrapper->shadow_alpha = alpha;
+	/* the shadow is drawn by the parent around the wrapper's snapshot */
+	wrapper_widget_invalidate_ancestor_draw_caches(wrapper);
 	GtkWidget *parent = gtk_widget_get_parent(GTK_WIDGET(wrapper));
 	gtk_widget_queue_draw(parent ? parent : GTK_WIDGET(wrapper));
 }
@@ -415,6 +571,8 @@ void wrapper_widget_set_outline_clip(WrapperWidget *wrapper, gboolean enabled, g
 	g_clear_pointer(&wrapper->outline_clip_path, gsk_path_unref);
 	if (path)
 		wrapper->outline_clip_path = gsk_path_ref(path);
+	/* the clip is pushed by wrapper_widget_snapshot() around the (cached) content */
+	wrapper_widget_invalidate_ancestor_draw_caches(wrapper);
 	gtk_widget_queue_draw(GTK_WIDGET(wrapper));
 }
 
@@ -457,6 +615,8 @@ static void wrapper_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
 	if (wrapper->gone && !wrapper->animating) // GONE: not drawn; the GTK hide may still be waiting for an idle
 		return;
 	snapshot_in_progress++;
+	gboolean was_in_snapshot = wrapper->in_snapshot;
+	wrapper->in_snapshot = TRUE;
 
 	jobject transformation = NULL;
 	gboolean push_opacity = FALSE;
@@ -509,58 +669,99 @@ static void wrapper_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
 	}
 	if (wrapper->have_custom_draw_method) {
 		JNIEnv *env = get_jni_env();
-		ensure_canvas_snapshot_fields(env, wrapper->canvas);
-		/* AOSP: EdgeEffect.draw() stretches the RenderNode of the view it draws into; View clears the
-		 * stretch before each draw and hwui applies it when it draws the node. A view that stretched
-		 * before draws into its own snapshot here, so the stretch can be applied to all it drew. */
-		GdkSnapshot *content = (wrapper->may_stretch || wrapper->defers_render_nodes) ? gtk_snapshot_new() : snapshot;
-		(*env)->SetFloatField(env, wrapper->canvas, snapshot_fields.canvas_stretch_x, 0);
-		(*env)->SetFloatField(env, wrapper->canvas, snapshot_fields.canvas_stretch_y, 0);
-		(*env)->SetLongField(env, wrapper->canvas, snapshot_fields.canvas_snapshot, _INTPTR(content));
-		/* AOSP: the view records into a canvas of its own size (Canvas.getWidth()/getHeight()) */
-		(*env)->SetIntField(env, wrapper->canvas, snapshot_fields.canvas_width, wrapper->real_width);
-		(*env)->SetIntField(env, wrapper->canvas, snapshot_fields.canvas_height, wrapper->real_height);
-		(*env)->SetBooleanField(env, wrapper->canvas, snapshot_fields.canvas_drew_render_node, FALSE);
-		J__View__draw(env, wrapper->jobj, wrapper->canvas);
-		if ((*env)->ExceptionCheck(env)) {
-			(*env)->ExceptionDescribe(env);
-			(*env)->ExceptionClear(env);
-		}
-		J__GskCanvas__finishRecording(env, wrapper->canvas, wrapper->jobj);
-		if ((*env)->ExceptionCheck(env)) {
-			(*env)->ExceptionDescribe(env);
-			(*env)->ExceptionClear(env);
-		}
-		float stretch_x = (*env)->GetFloatField(env, wrapper->canvas, snapshot_fields.canvas_stretch_x);
-		float stretch_y = (*env)->GetFloatField(env, wrapper->canvas, snapshot_fields.canvas_stretch_y);
-		if (!wrapper->defers_render_nodes && (*env)->GetBooleanField(env, wrapper->canvas, snapshot_fields.canvas_drew_render_node)) {
-			/* from the next frame on; this one may show a render node that was recorded again after it was drawn */
-			wrapper->defers_render_nodes = TRUE;
-			(*env)->SetBooleanField(env, wrapper->canvas, snapshot_fields.canvas_defer_render_nodes, TRUE);
-			gtk_widget_queue_draw(widget);
-		}
-		if (content != snapshot) {
-			GskRenderNode *node = gtk_snapshot_free_to_node(content);
-			jobject deferred_children = wrapper->defers_render_nodes ? (*env)->GetObjectField(env, wrapper->canvas, snapshot_fields.canvas_deferred_children) : NULL;
-			if (node && deferred_children)
-				node = _PTR(J__RenderNode__resolveDeferredChildren(env, deferred_children, _INTPTR(node)));
-			if (deferred_children)
-				(*env)->DeleteLocalRef(env, deferred_children);
-			if (node && (stretch_x != 0 || stretch_y != 0)) {
-				float w = wrapper->real_width > 0 ? wrapper->real_width : gtk_widget_get_width(widget);
-				float h = wrapper->real_height > 0 ? wrapper->real_height : gtk_widget_get_height(widget);
-				GskRenderNode *stretched = atl_stretch_node(node, w, h, stretch_x, stretch_y);
-				gtk_snapshot_append_node(snapshot, stretched);
-				gsk_render_node_unref(stretched);
-			} else if (node) {
-				gtk_snapshot_append_node(snapshot, node);
+		/* Reuse a previously recorded draw when nothing invalidated it. View animations, clips, opacity and the
+		 * view's own GTK allocation transform are all applied around the cached node. Nested snapshots of the
+		 * same wrapper and views that need the deferred-render-node or stretch post-processing fall back to the
+		 * direct path. */
+		gboolean cache_allowed = !custom_draw_cache_disabled() && !was_in_snapshot && wrapper->jobj && wrapper->canvas
+		    && !wrapper->may_stretch && !wrapper->defers_render_nodes;
+		if (cache_allowed && wrapper->cached_draw_valid) {
+			if (wrapper->cached_draw_node) {
+				GskRenderNode *cached = gsk_render_node_ref(wrapper->cached_draw_node);
+				gtk_snapshot_append_node(snapshot, cached);
+				gsk_render_node_unref(cached);
 			}
-			if (node)
-				gsk_render_node_unref(node);
-		} else if (stretch_x != 0 || stretch_y != 0) {
-			/* the first stretch of this view shows from the next frame on */
-			wrapper->may_stretch = TRUE;
-			gtk_widget_queue_draw(widget);
+		} else {
+			if (!cache_allowed && wrapper->cached_draw_valid)
+				clear_wrapper_draw_cache(wrapper);
+			/* Widgets that paint or animate themselves from GTK without an Android invalidation (a text cursor,
+			 * a switch, a scrolled window, web content, ...) cannot be recorded into an ancestor's cache. */
+			gboolean cache_miss = cache_allowed && !wrapper_has_volatile_descendant(wrapper);
+			if (cache_miss)
+				connect_wrapper_cache_hooks(widget);
+			ensure_canvas_snapshot_fields(env, wrapper->canvas);
+			/* AOSP: EdgeEffect.draw() stretches the RenderNode of the view it draws into; View clears the
+			 * stretch before each draw and hwui applies it when it draws the node. A view that stretched
+			 * before draws into its own snapshot here, so the stretch can be applied to all it drew. */
+			GdkSnapshot *content = (cache_miss || wrapper->may_stretch || wrapper->defers_render_nodes) ? gtk_snapshot_new() : snapshot;
+			(*env)->SetFloatField(env, wrapper->canvas, snapshot_fields.canvas_stretch_x, 0);
+			(*env)->SetFloatField(env, wrapper->canvas, snapshot_fields.canvas_stretch_y, 0);
+			(*env)->SetLongField(env, wrapper->canvas, snapshot_fields.canvas_snapshot, _INTPTR(content));
+			/* AOSP: the view records into a canvas of its own size (Canvas.getWidth()/getHeight()) */
+			(*env)->SetIntField(env, wrapper->canvas, snapshot_fields.canvas_width, wrapper->real_width);
+			(*env)->SetIntField(env, wrapper->canvas, snapshot_fields.canvas_height, wrapper->real_height);
+			(*env)->SetBooleanField(env, wrapper->canvas, snapshot_fields.canvas_drew_render_node, FALSE);
+			guint cache_generation = wrapper->draw_cache_generation;
+			J__View__draw(env, wrapper->jobj, wrapper->canvas);
+			gboolean had_exception = (*env)->ExceptionCheck(env);
+			if (had_exception) {
+				(*env)->ExceptionDescribe(env);
+				(*env)->ExceptionClear(env);
+			}
+			J__GskCanvas__finishRecording(env, wrapper->canvas, wrapper->jobj);
+			if ((*env)->ExceptionCheck(env)) {
+				(*env)->ExceptionDescribe(env);
+				(*env)->ExceptionClear(env);
+				had_exception = TRUE;
+			}
+			float stretch_x = (*env)->GetFloatField(env, wrapper->canvas, snapshot_fields.canvas_stretch_x);
+			float stretch_y = (*env)->GetFloatField(env, wrapper->canvas, snapshot_fields.canvas_stretch_y);
+			gboolean drew_render_node = (*env)->GetBooleanField(env, wrapper->canvas, snapshot_fields.canvas_drew_render_node);
+			if (!wrapper->defers_render_nodes && drew_render_node) {
+				/* from the next frame on; this one may show a render node that was recorded again after it was drawn */
+				wrapper->defers_render_nodes = TRUE;
+				(*env)->SetBooleanField(env, wrapper->canvas, snapshot_fields.canvas_defer_render_nodes, TRUE);
+				gtk_widget_queue_draw(widget);
+			}
+			if (content != snapshot) {
+				GskRenderNode *node = gtk_snapshot_free_to_node(content);
+				jobject deferred_children = wrapper->defers_render_nodes ? (*env)->GetObjectField(env, wrapper->canvas, snapshot_fields.canvas_deferred_children) : NULL;
+				if (node && deferred_children)
+					node = _PTR(J__RenderNode__resolveDeferredChildren(env, deferred_children, _INTPTR(node)));
+				if (deferred_children)
+					(*env)->DeleteLocalRef(env, deferred_children);
+				/* The first stretch of a view that has not stretched before shows from the next frame on
+				 * (as with the direct-to-snapshot path below), so do not apply it to this frame. */
+				gboolean first_stretch = cache_miss && !wrapper->may_stretch && (stretch_x != 0 || stretch_y != 0);
+				if (node && (stretch_x != 0 || stretch_y != 0) && !first_stretch) {
+					float w = wrapper->real_width > 0 ? wrapper->real_width : gtk_widget_get_width(widget);
+					float h = wrapper->real_height > 0 ? wrapper->real_height : gtk_widget_get_height(widget);
+					GskRenderNode *stretched = atl_stretch_node(node, w, h, stretch_x, stretch_y);
+					gtk_snapshot_append_node(snapshot, stretched);
+					gsk_render_node_unref(stretched);
+				} else if (node) {
+					gtk_snapshot_append_node(snapshot, node);
+				}
+				if (first_stretch) {
+					wrapper->may_stretch = TRUE;
+					gtk_widget_queue_draw(widget);
+				}
+				if (cache_miss && !had_exception && !first_stretch && !drew_render_node
+				    && !wrapper->may_stretch && !wrapper->defers_render_nodes
+				    && wrapper->draw_cache_generation == cache_generation) {
+					if (wrapper->cached_draw_node)
+						gsk_render_node_unref(wrapper->cached_draw_node);
+					wrapper->cached_draw_node = node; /* may be NULL for an empty draw */
+					wrapper->cached_draw_valid = TRUE;
+					node = NULL;
+				}
+				if (node)
+					gsk_render_node_unref(node);
+			} else if (stretch_x != 0 || stretch_y != 0) {
+				/* the first stretch of this view shows from the next frame on */
+				wrapper->may_stretch = TRUE;
+				gtk_widget_queue_draw(widget);
+			}
 		}
 	} else {
 		GtkWidget *widget = &wrapper->parent_instance;
@@ -578,6 +779,7 @@ static void wrapper_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
 	if (transformation)
 		gtk_snapshot_restore(snapshot);
 
+	wrapper->in_snapshot = was_in_snapshot;
 	snapshot_in_progress--;
 }
 
@@ -639,8 +841,10 @@ GtkWidget *wrapper_widget_new(void)
 
 void wrapper_widget_set_child(WrapperWidget *parent, GtkWidget *child) // TODO: make sure there can only be one child
 {
+	wrapper_widget_invalidate_draw_cache(parent);
 	gtk_widget_insert_before(child, GTK_WIDGET(parent), NULL);
 	parent->child = child;
+	connect_wrapper_cache_hooks(GTK_WIDGET(parent));
 }
 
 static guint queue_queue_redraw(GtkWidget *widget)
@@ -653,12 +857,16 @@ static guint queue_queue_redraw(GtkWidget *widget)
 
 static gboolean animation_tick(GtkWidget *widget, GdkFrameClock *frame_clock, gpointer user_data)
 {
+	/* the animation transformation is applied around the cached draw, but the ancestors recorded this wrapper
+	 * with the previous frame's transformation */
+	wrapper_widget_invalidate_ancestor_draw_caches(WRAPPER_WIDGET(widget));
 	gtk_widget_queue_draw(widget);
 	return G_SOURCE_CONTINUE;
 }
 
 void wrapper_widget_set_animating(WrapperWidget *wrapper, gboolean animating)
 {
+	wrapper_widget_invalidate_ancestor_draw_caches(wrapper);
 	wrapper->animating = animating;
 	if (animating && !wrapper->animation_tick) {
 		wrapper->animation_tick = gtk_widget_add_tick_callback(GTK_WIDGET(wrapper), animation_tick, NULL, NULL);
@@ -670,6 +878,9 @@ void wrapper_widget_set_animating(WrapperWidget *wrapper, gboolean animating)
 
 void wrapper_widget_queue_draw(WrapperWidget *wrapper)
 {
+	/* Android invalidated this view (or a drawable, text, style, ... changed): its recorded draw, and every
+	 * ancestor's snapshot that includes it, is stale */
+	wrapper_widget_invalidate_draw_cache(wrapper);
 	if (wrapper->have_custom_draw_method && !g_object_get_data(G_OBJECT(wrapper), "atl-redraw-idle")) {
 		/* schedule the call to gtk_widget_queue_draw for a future event loop pass in case we're currently inside the snapshot */
 		/* GTK+ uses G_PRIORITY_HIGH_IDLE + 10 for resizing operations, and G_PRIORITY_HIGH_IDLE + 20 for drawing operations. */
@@ -1251,10 +1462,19 @@ static void root_changed_cb(WrapperWidget *wrapper, GParamSpec *pspec, gpointer 
  * an overridden onDraw()/draw()/dispatchDraw()) */
 void wrapper_widget_draw_through_java(WrapperWidget *wrapper, JNIEnv *env)
 {
-	if (wrapper->have_custom_draw_method)
+	if (wrapper->have_custom_draw_method) {
+		/* the wrapper already draws through Java: make sure a cached draw is refreshed too */
+		if (wrapper->cached_draw_valid) {
+			wrapper_widget_invalidate_draw_cache(wrapper);
+			gtk_widget_queue_draw(GTK_WIDGET(wrapper));
+		} else {
+			wrapper_widget_invalidate_draw_cache(wrapper);
+		}
 		return;
+	}
 	wrapper->have_custom_draw_method = true;
 	wrapper->canvas = _REF(J_new__GskCanvas(env, 0));
+	wrapper_widget_invalidate_draw_cache(wrapper);
 	gtk_widget_queue_draw(GTK_WIDGET(wrapper));
 }
 
@@ -1303,6 +1523,7 @@ void wrapper_widget_set_jobject(WrapperWidget *wrapper, JNIEnv *env, jobject job
 	g_signal_connect(wrapper, "notify::has-focus", G_CALLBACK(focus_changed_cb), wrapper);
 	if (wrapper->child)
 		g_signal_connect(wrapper->child, "notify::has-focus", G_CALLBACK(focus_changed_cb), wrapper);
+	connect_wrapper_cache_hooks(GTK_WIDGET(wrapper));
 }
 
 void wrapper_widget_set_layout_params(WrapperWidget *wrapper, int width, int height)
@@ -1313,6 +1534,9 @@ void wrapper_widget_set_layout_params(WrapperWidget *wrapper, int width, int hei
 
 void wrapper_widget_set_background(WrapperWidget *wrapper, GdkPaintable *paintable)
 {
+	/* the background widget is snapshotted by View.draw() (custom drawn) or by the wrapper's child snapshot */
+	wrapper_widget_invalidate_draw_cache(wrapper);
+	disconnect_background_paintable_handler(wrapper);
 	if (!paintable) {
 		if (wrapper->background) {
 			gtk_widget_unparent(wrapper->background);
@@ -1330,6 +1554,8 @@ void wrapper_widget_set_background(WrapperWidget *wrapper, GdkPaintable *paintab
 		gtk_widget_insert_after(wrapper->background, GTK_WIDGET(wrapper), NULL);
 	}
 	gtk_picture_set_paintable(GTK_PICTURE(wrapper->background), paintable);
+	g_signal_connect(paintable, "invalidate-contents", G_CALLBACK(background_paintable_invalidated_cb), wrapper);
+	g_signal_connect(paintable, "invalidate-size", G_CALLBACK(background_paintable_invalidated_cb), wrapper);
 }
 
 static gboolean on_touch_event_consume(GtkEventControllerLegacy *controller, GdkEvent *event)

@@ -63,6 +63,16 @@ struct _WrapperWidget {
 	gboolean defers_render_nodes;
 	/* the view's matrix has no inverse (scale 0): laid out without it and not drawn (see native_layout()) */
 	gboolean singular_matrix;
+	/* last allocation of the wrapper widget, to invalidate the cached draw on a size change */
+	int gtk_allocated_width;
+	int gtk_allocated_height;
+	/* recorded GskRenderNode of the view's Java draw; reused while nothing invalidated it. The node is in the
+	 * view's own coordinates: transforms, clips, opacity and animation are applied by wrapper_widget_snapshot()
+	 * around it. Set ATL_DISABLE_CUSTOM_DRAW_CACHE to turn it off. */
+	GskRenderNode *cached_draw_node;
+	gboolean cached_draw_valid;
+	guint draw_cache_generation;
+	gboolean in_snapshot;
 };
 
 struct _WrapperWidgetClass {
@@ -78,6 +88,12 @@ void wrapper_widget_set_child(WrapperWidget *parent, GtkWidget *child);
 void wrapper_widget_set_jobject(WrapperWidget *wrapper, JNIEnv *env, jobject jobj);
 void wrapper_widget_draw_through_java(WrapperWidget *wrapper, JNIEnv *env);
 void wrapper_widget_queue_draw(WrapperWidget *wrapper);
+/* discard the cached Java draw of this wrapper and its ancestor wrappers (content changed), or only of the
+ * ancestors (an outer state of this wrapper changed: position, clip, visibility, opacity, shadow) */
+void wrapper_widget_invalidate_draw_cache(WrapperWidget *wrapper);
+void wrapper_widget_invalidate_ancestor_draw_caches(WrapperWidget *wrapper);
+/* find the nearest WrapperWidget of a GTK widget and invalidate it and its ancestors */
+void wrapper_widget_invalidate_draw_cache_for_widget(GtkWidget *widget);
 void wrapper_widget_set_layout_params(WrapperWidget *wrapper, int width, int height);
 void wrapper_widget_add_key_controller(WrapperWidget *wrapper, gboolean focus_only);
 /* the Android key code and meta state of a GTK key event */
