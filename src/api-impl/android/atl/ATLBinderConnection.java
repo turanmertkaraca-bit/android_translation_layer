@@ -79,23 +79,32 @@ public final class ATLBinderConnection {
 	private final ExecutorService oneway = Executors.newSingleThreadExecutor(new BinderThreadFactory("oneway"));
 
 	private static final AtomicInteger binderThreads = new AtomicInteger();
-	/* The binder thread pool. With an unbounded queue a ThreadPoolExecutor never grows past its core
-	 * size, so the core size is the limit: with one thread, a call that waits for another process
-	 * (bindService() into a process that calls back) blocked every other incoming call until its time
-	 * ran out. A small pool is enough for those callbacks without letting sequential oneway calls (each
-	 * execute() adds a worker while below the core size) create a thread per call; oneway transactions
-	 * are serialized per binder by ATLOtherAppBinder and per connection by its own executor. Idle
-	 * threads end after 60 s. */
-	private static final int POOL_SIZE = 4;
+	/* The pool of incoming two-way binder transactions, like ProcessState's (at most 15 threads). With an
+	 * unbounded queue a ThreadPoolExecutor never grows past its core size, so the core size is the limit: with
+	 * one thread, a call that waits for another process (bindService() into a process that calls back) blocked
+	 * every other incoming call until its time ran out. Idle threads end after 60 s. One-way dispatch for
+	 * ATLOtherAppBinder runs on its own bounded pool below, so blocking app code in a one-way call cannot take
+	 * away the threads needed for binder replies and callbacks. */
+	private static final int POOL_SIZE = 15;
 	private static final ThreadPoolExecutor pool = new ThreadPoolExecutor(POOL_SIZE, POOL_SIZE, 60, TimeUnit.SECONDS,
 	                                                                       new LinkedBlockingQueue<Runnable>(), new BinderThreadFactory(null));
+	/* ATLOtherAppBinder's one-way calls call app code, which may block waiting for the main thread (e.g.
+	 * runBlocking in a service) or for its own binder replies. Give them a separate small, bounded pool so
+	 * they cannot exhaust the transaction pool above, and keep its core size small so sequential one-way
+	 * calls do not grow it beyond this bound; idle threads end after 60 s. Per-binder ordering is kept by
+	 * ATLOtherAppBinder (a binder has at most one dispatch running at a time). */
+	private static final int ONEWAY_DISPATCH_THREADS = 4;
+	private static final ThreadPoolExecutor otherAppOnewayPool = new ThreadPoolExecutor(
+		ONEWAY_DISPATCH_THREADS, ONEWAY_DISPATCH_THREADS, 60, TimeUnit.SECONDS,
+		new LinkedBlockingQueue<Runnable>(), new BinderThreadFactory("other-oneway"));
 	static {
 		pool.allowCoreThreadTimeOut(true);
+		otherAppOnewayPool.allowCoreThreadTimeOut(true);
 	}
 
-	/* a transaction for this process's binder threads (ATLOtherAppBinder) */
+	/* run a one-way dispatch for another app's binder (ATLOtherAppBinder) on its dedicated pool */
 	static void executeOnBinderThread(Runnable r) {
-		pool.execute(r);
+		otherAppOnewayPool.execute(r);
 	}
 
 	private static final class BinderThreadFactory implements ThreadFactory {

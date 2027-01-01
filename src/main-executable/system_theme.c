@@ -29,6 +29,7 @@
 #endif
 
 #include "system_theme.h"
+#include "../api-impl-jni/widgets/WrapperWidget.h"
 
 static char *config_dir = NULL;
 static GtkCssProvider *user_provider = NULL;
@@ -484,6 +485,8 @@ static void apply(void)
 	load_css(font_name);
 	g_free(font_name);
 	load_window_buttons();
+	/* the providers and settings changed every GTK widget's style: recorded draws hold the old style */
+	wrapper_widget_invalidate_all_draw_caches();
 }
 
 static gboolean reload(gpointer user_data)

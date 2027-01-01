@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include <gio/gunixinputstream.h>
+#include <glib/gstdio.h>
 #include <gtk/gtk.h>
 #include <math.h>
 #include <string.h>
@@ -18,6 +19,10 @@
 #include "android_content_Context.h"
 #include "../app/android_app_Activity.h"
 #include "../views/android_view_Display.h"
+#include "../widgets/WrapperWidget.h"
+
+/* the main thread that runs GTK and the Java main looper (android_os_MessageQueue.c) */
+extern GThread *main_thread_id;
 
 static void monitor_changed_cb(GdkSurface *surface, GdkMonitor *monitor, jobject configuration)
 {
@@ -88,6 +93,13 @@ static guint64 appearance_key_seq[APPEARANCE_KEY_COUNT];
 static gboolean appearance_cache_loaded = FALSE;
 static gboolean appearance_portal_started = FALSE;
 static GDBusConnection *appearance_bus = NULL;
+/* Asynchronous appearance changes may arrive while the app is still starting (Context's class initializer can
+ * run on a worker thread): they are applied once main.c says the Application is created. */
+static gboolean appearance_ready = FALSE;
+static gboolean appearance_pending = FALSE;
+static guint32 appearance_applied_night = 0;
+static jfloat appearance_applied_contrast = 0;
+static guint32 appearance_applied_accent = 0;
 
 static int appearance_key_index(const char *key)
 {
@@ -121,15 +133,28 @@ static jfloat appearance_contrast(void)
 	return contrast == 1 ? 1.0f : 0.0f;
 }
 
-static void appearance_apply_gtk_color_scheme(void)
+static gboolean appearance_apply_gtk_color_scheme_on_main(gpointer data)
 {
+	guint32 scheme = GPOINTER_TO_UINT(data);
 #if GTK_CHECK_VERSION(4, 20, 0)
 	/* 0 UNSUPPORTED, 1 DEFAULT, 2 DARK, 3 LIGHT (GtkInterfaceColorScheme) */
 	g_object_set(gtk_settings_get_default(), "gtk-interface-color-scheme",
-	             color_scheme == 1 ? 2 : color_scheme == 2 ? 3 : 1, NULL);
+	             scheme == 1 ? 2 : scheme == 2 ? 3 : 1, NULL);
 #else
-	g_object_set(gtk_settings_get_default(), "gtk-application-prefer-dark-theme", color_scheme == 1, NULL);
+	g_object_set(gtk_settings_get_default(), "gtk-application-prefer-dark-theme", scheme == 1, NULL);
 #endif
+	return G_SOURCE_REMOVE;
+}
+
+static void appearance_apply_gtk_color_scheme(void)
+{
+	/* GtkSettings is a GTK object: if Context's static init runs on a worker thread, apply the cached color
+	 * scheme on the main thread instead */
+	guint32 scheme = color_scheme;
+	if (main_thread_id && g_thread_self() != main_thread_id)
+		g_main_context_invoke(NULL, appearance_apply_gtk_color_scheme_on_main, GUINT_TO_POINTER(scheme));
+	else
+		appearance_apply_gtk_color_scheme_on_main(GUINT_TO_POINTER(scheme));
 }
 
 static gboolean appearance_setting(const char *namespace, const char *key, GVariant *value)
@@ -220,8 +245,15 @@ static void appearance_save_cache(void)
 /* the appearance changed while the app runs: a change of the global configuration, as on Android */
 static void appearance_changed(gboolean colors)
 {
+	if (!appearance_ready) {
+		/* applied by appearance_app_ready() once the Application exists */
+		appearance_pending = TRUE;
+		return;
+	}
 	JNIEnv *env = get_jni_env();
-	J__ActivityThread__setNightMode(env, appearance_ui_mode_night(), appearance_contrast());
+	jint night = appearance_ui_mode_night();
+	jfloat contrast = appearance_contrast();
+	J__ActivityThread__setNightMode(env, night, contrast);
 	if ((*env)->ExceptionCheck(env)) {
 		(*env)->ExceptionDescribe(env);
 		(*env)->ExceptionClear(env);
@@ -234,7 +266,27 @@ static void appearance_changed(gboolean colors)
 			(*env)->ExceptionClear(env);
 		}
 	}
+	appearance_applied_night = night;
+	appearance_applied_contrast = contrast;
+	appearance_applied_accent = accent_color;
+	/* Gtk settings changes invalidate cached draws through WrapperWidget; the theme overlay changes Android
+	 * resources without a GtkSettings notify, so invalidate the recorded draws here too */
+	wrapper_widget_invalidate_all_draw_caches();
 	activity_ensure_configuration();
+}
+
+/* main.c calls this once the Application is created (after onCreate()): asynchronous appearance changes can now
+ * reach the Java configuration. A change that arrived during startup is applied here. */
+void appearance_app_ready(void)
+{
+	appearance_ready = TRUE;
+	if (!appearance_pending)
+		return;
+	appearance_pending = FALSE;
+	gboolean colors = appearance_contrast() != appearance_applied_contrast || accent_color != appearance_applied_accent;
+	gboolean night_changed = appearance_ui_mode_night() != appearance_applied_night;
+	if (night_changed || colors)
+		appearance_changed(colors);
 }
 
 /* the SettingChanged signal of org.freedesktop.portal.Settings: (ssv), on the main context */
@@ -331,6 +383,10 @@ static void appearance_bus_ready(GObject *source, GAsyncResult *result, gpointer
 		return;
 	}
 	appearance_bus = bus;
+	/* both the signal subscription and the async call deliver on the thread-default main context of the
+	 * thread that starts them: make it the global default context (the main loop's), not a worker's */
+	GMainContext *context = g_main_context_default();
+	g_main_context_push_thread_default(context);
 	g_dbus_connection_signal_subscribe(bus, "org.freedesktop.portal.Desktop", "org.freedesktop.portal.Settings",
 	                                   "SettingChanged", "/org/freedesktop/portal/desktop", "org.freedesktop.appearance",
 	                                   G_DBUS_SIGNAL_FLAGS_NONE, appearance_signal_cb, NULL, NULL);
@@ -342,6 +398,19 @@ static void appearance_bus_ready(GObject *source, GAsyncResult *result, gpointer
 	                       "org.freedesktop.portal.Settings", "ReadAll", args, G_VARIANT_TYPE("(a{sa{sv}})"),
 	                       G_DBUS_CALL_FLAGS_NONE, -1, NULL, appearance_read_all_cb, request);
 	g_variant_unref(args);
+	g_main_context_pop_thread_default(context);
+}
+
+/* Start the portal connection on the global default main context (NULL means the global default, not the
+ * calling thread's thread-default context), so replies and signals reach the loop that GTK runs even when
+ * Context's static initializer runs on a worker thread. */
+static void appearance_start_portal(gpointer user_data)
+{
+	(void)user_data;
+	GMainContext *context = g_main_context_default();
+	g_main_context_push_thread_default(context);
+	g_bus_get(G_BUS_TYPE_SESSION, NULL, appearance_bus_ready, NULL);
+	g_main_context_pop_thread_default(context);
 }
 
 /* Apply the cached appearance at once and ask the portal asynchronously: the startup (and a portal that
@@ -355,7 +424,7 @@ static void appearance_init(void)
 	}
 	if (!appearance_portal_started) {
 		appearance_portal_started = TRUE;
-		g_bus_get(G_BUS_TYPE_SESSION, NULL, appearance_bus_ready, NULL);
+		g_main_context_invoke(NULL, appearance_start_portal, NULL);
 	}
 }
 
@@ -445,11 +514,19 @@ JNIEXPORT void JNICALL Java_android_content_Context_native_1updateConfig(JNIEnv 
 	_SET_INT_FIELD(config, "navigationHidden", /*NAVIGATIONHIDDEN_YES*/ 2);
 
 	appearance_init();
-	_SET_INT_FIELD(config, "uiMode", (_GET_INT_FIELD(config, "uiMode") & ~/*UI_MODE_NIGHT_MASK*/ 0x30) | appearance_ui_mode_night());
+	/* read the appearance once: a portal reply racing with a static init on a worker thread is applied by
+	 * appearance_app_ready() if it changes these values after they went into the Java configuration */
+	jint night = appearance_ui_mode_night();
+	jfloat contrast_value = appearance_contrast();
+	guint32 accent = accent_color;
+	appearance_applied_night = night;
+	appearance_applied_contrast = contrast_value;
+	appearance_applied_accent = accent;
+	_SET_INT_FIELD(config, "uiMode", (_GET_INT_FIELD(config, "uiMode") & ~/*UI_MODE_NIGHT_MASK*/ 0x30) | night);
 	jclass ui_mode_manager = (*env)->FindClass(env, "android/app/UiModeManager");
-	(*env)->SetStaticFloatField(env, ui_mode_manager, _STATIC_FIELD_ID(ui_mode_manager, "sContrast", "F"), appearance_contrast());
+	(*env)->SetStaticFloatField(env, ui_mode_manager, _STATIC_FIELD_ID(ui_mode_manager, "sContrast", "F"), contrast_value);
 	jclass theme_overlay = (*env)->FindClass(env, "android/atl/ATLThemeOverlay");
-	_SET_STATIC_INT_FIELD(theme_overlay, "sAccentColor", accent_color);
+	_SET_STATIC_INT_FIELD(theme_overlay, "sAccentColor", accent);
 }
 
 void update_config_for_window(GtkWindow *window)

@@ -94,6 +94,8 @@ void wrapper_widget_invalidate_draw_cache(WrapperWidget *wrapper);
 void wrapper_widget_invalidate_ancestor_draw_caches(WrapperWidget *wrapper);
 /* find the nearest WrapperWidget of a GTK widget and invalidate it and its ancestors */
 void wrapper_widget_invalidate_draw_cache_for_widget(GtkWidget *widget);
+/* discard every cached draw (after a GTK theme/CSS/GtkSettings change) and redraw them */
+void wrapper_widget_invalidate_all_draw_caches(void);
 void wrapper_widget_set_layout_params(WrapperWidget *wrapper, int width, int height);
 void wrapper_widget_add_key_controller(WrapperWidget *wrapper, gboolean focus_only);
 /* the Android key code and meta state of a GTK key event */

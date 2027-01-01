@@ -67,14 +67,76 @@ static gboolean custom_draw_cache_disabled(void)
 	return disabled;
 }
 
-static void clear_wrapper_draw_cache(WrapperWidget *wrapper)
+/* Every live WrapperWidget is tracked so that a change of the GTK theme, CSS or GtkSettings can invalidate all
+ * recorded draws at once: a GskRenderNode holds the resolved colors, fonts and icons of the GTK widgets in it.
+ * Weakly, through dispose, so a widget never stays in the table after it is gone. */
+static GHashTable *wrapper_widgets;
+
+static void register_wrapper_for_cache_invalidation(WrapperWidget *wrapper)
 {
+	if (!wrapper_widgets)
+		wrapper_widgets = g_hash_table_new(g_direct_hash, g_direct_equal);
+	g_hash_table_add(wrapper_widgets, wrapper);
+}
+
+static void unregister_wrapper_for_cache_invalidation(WrapperWidget *wrapper)
+{
+	if (wrapper_widgets)
+		g_hash_table_remove(wrapper_widgets, wrapper);
+}
+
+static gboolean clear_wrapper_draw_cache(WrapperWidget *wrapper)
+{
+	gboolean had_cache = wrapper->cached_draw_node || wrapper->cached_draw_valid;
 	if (wrapper->cached_draw_node) {
 		gsk_render_node_unref(wrapper->cached_draw_node);
 		wrapper->cached_draw_node = NULL;
 	}
 	wrapper->cached_draw_valid = FALSE;
 	wrapper->draw_cache_generation++;
+	return had_cache;
+}
+
+/* the GTK style or settings changed (theme, fonts, light/dark, CSS providers, theme overlay): every cached draw
+ * was recorded with the old style and must be recorded again, then redrawn. Main thread only. */
+void wrapper_widget_invalidate_all_draw_caches(void)
+{
+	if (!wrapper_widgets)
+		return;
+	GHashTableIter iter;
+	gpointer key;
+	g_hash_table_iter_init(&iter, wrapper_widgets);
+	while (g_hash_table_iter_next(&iter, &key, NULL)) {
+		WrapperWidget *wrapper = key;
+		if (clear_wrapper_draw_cache(wrapper))
+			gtk_widget_queue_draw(GTK_WIDGET(wrapper));
+	}
+}
+
+/* GtkSettings notifies theme, font, icon theme and color scheme changes (the settings portal and system_theme.c
+ * update them while the app runs). */
+static void settings_style_changed(GObject *settings, GParamSpec *pspec, gpointer user_data)
+{
+	(void)settings;
+	(void)user_data;
+	if (!pspec)
+		return;
+	const char *name = pspec->name;
+	if (!strcmp(name, "gtk-theme-name") || !strcmp(name, "gtk-font-name") || !strcmp(name, "gtk-icon-theme-name")
+	    || !strcmp(name, "gtk-application-prefer-dark-theme") || !strcmp(name, "gtk-interface-color-scheme"))
+		wrapper_widget_invalidate_all_draw_caches();
+}
+
+static void hook_style_settings(void)
+{
+	static gboolean hooked;
+	if (hooked)
+		return;
+	GtkSettings *settings = gtk_settings_get_default();
+	if (!settings)
+		return;
+	g_signal_connect(settings, "notify", G_CALLBACK(settings_style_changed), NULL);
+	hooked = TRUE;
 }
 
 void wrapper_widget_invalidate_draw_cache(WrapperWidget *wrapper)
@@ -283,15 +345,17 @@ static void wrapper_widget_get_property(GObject *object, guint property_id, GVal
 static void wrapper_widget_init(WrapperWidget *wrapper_widget)
 {
 	wrapper_widget->clip_children = TRUE;
+	register_wrapper_for_cache_invalidation(wrapper_widget);
+	hook_style_settings();
 }
 
 static void wrapper_widget_dispose(GObject *wrapper_widget)
 {
 	GtkWidget *widget = GTK_WIDGET(wrapper_widget);
+	unregister_wrapper_for_cache_invalidation(WRAPPER_WIDGET(wrapper_widget));
 	disconnect_background_paintable_handler(WRAPPER_WIDGET(wrapper_widget));
 	g_clear_pointer(&WRAPPER_WIDGET(wrapper_widget)->outline_clip_path, gsk_path_unref);
-	g_clear_pointer(&WRAPPER_WIDGET(wrapper_widget)->cached_draw_node, gsk_render_node_unref);
-	WRAPPER_WIDGET(wrapper_widget)->cached_draw_valid = FALSE;
+	clear_wrapper_draw_cache(WRAPPER_WIDGET(wrapper_widget));
 	GtkWidget *child = gtk_widget_get_first_child(widget);
 	while (child) {
 		GtkWidget *_child = gtk_widget_get_next_sibling(child);

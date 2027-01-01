@@ -393,7 +393,8 @@ static jlong decode_bytes(JNIEnv *env, GBytes *bytes, jobject outPadding, jobjec
 
 	/* WebP is decoded in process by libwebp, including a scaled decode for inSampleSize and a header-only
 	 * decode for inJustDecodeBounds. gdk-pixbuf may hand WebP to a sandboxed loader process, fall back to it
-	 * if libwebp cannot decode the image. */
+	 * if libwebp cannot decode the image. For inPreferredConfig=ALPHA_8 leave the pixels to the gdk-pixbuf /
+	 * gray_to_alpha path below, which turns a grayscale image into an ALPHA_8 texture. */
 	WebPInfo webp_info;
 	gboolean webp = mime && !strcmp(mime, "image/webp") && get_webp_info(data, data_size, &webp_info);
 	if (webp && bounds_only) {
@@ -403,7 +404,7 @@ static jlong decode_bytes(JNIEnv *env, GBytes *bytes, jobject outPadding, jobjec
 		set_out_mime_type(env, opts, mime);
 		return 1; // BOUNDS_ONLY_TEXTURE: BitmapFactory.java skips making a Bitmap
 	}
-	if (webp) {
+	if (webp && !want_alpha) {
 		GdkTexture *texture = decode_webp(data, data_size, &webp_info, factor);
 		if (texture) {
 			set_out_mime_type(env, opts, mime);

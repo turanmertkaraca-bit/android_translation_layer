@@ -428,22 +428,33 @@ static enum titlebar_kind titlebar_kind(void)
 	return TITLEBAR_ATL;
 }
 
-/* the cached PNG is current when the source icon has not changed since it was written */
-static gboolean icon_cache_current(const char *path, const char *source_path)
+/* The cache name includes a hash of the source path and its stat identity, so the APK-extracted icon, the
+ * ATL_APP_ICON image and a changed source file each get their own PNG instead of reusing one by package name. */
+static char *window_icon_cache_name(const char *name, const char *source_path)
 {
-	if (!source_path)
-		return FALSE;
-	GStatBuf source_stat, cache_stat;
-	if (g_stat(source_path, &source_stat) != 0 || g_stat(path, &cache_stat) != 0 || !S_ISREG(cache_stat.st_mode))
-		return FALSE;
-	if (cache_stat.st_mtim.tv_sec != source_stat.st_mtim.tv_sec)
-		return cache_stat.st_mtim.tv_sec > source_stat.st_mtim.tv_sec;
-	return cache_stat.st_mtim.tv_nsec >= source_stat.st_mtim.tv_nsec;
+	if (!name || !source_path || !*source_path)
+		return NULL;
+	GString *identity = g_string_new(source_path);
+	GStatBuf st;
+	if (g_stat(source_path, &st) == 0)
+		g_string_append_printf(identity, "|dev=%" G_GUINT64_FORMAT "|ino=%" G_GUINT64_FORMAT "|size=%" G_GINT64_FORMAT
+		                       "|mtime=%" G_GINT64_FORMAT ".%09" G_GINT64_FORMAT "|ctime=%" G_GINT64_FORMAT ".%09" G_GINT64_FORMAT,
+		                       (guint64)st.st_dev, (guint64)st.st_ino, (gint64)st.st_size,
+		                       (gint64)st.st_mtim.tv_sec, (gint64)st.st_mtim.tv_nsec,
+		                       (gint64)st.st_ctim.tv_sec, (gint64)st.st_ctim.tv_nsec);
+	else
+		g_string_append(identity, "|missing");
+	char *digest = g_compute_checksum_for_string(G_CHECKSUM_SHA256, identity->str, (gssize)identity->len);
+	g_string_free(identity, TRUE);
+	char *icon_name = g_strdup_printf("%s-%.32s", name, digest);
+	g_free(digest);
+	return icon_name;
 }
 
 static gboolean save_window_icon(GdkTexture *texture, const char *path)
 {
-	char *tmp = g_strdup_printf("%s.%d.tmp", path, (int)getpid());
+	char *tmp = g_strdup_printf("%s.%d.%" G_GINT64_FORMAT ".%u.tmp", path, (int)getpid(),
+	                            g_get_monotonic_time(), g_random_int());
 	gboolean saved = gdk_texture_save_to_png(texture, tmp) && rename(tmp, path) == 0;
 	if (!saved)
 		unlink(tmp);
@@ -456,17 +467,23 @@ static gboolean save_window_icon(GdkTexture *texture, const char *path)
 static void set_window_icon_name(GtkWindow *window, GdkTexture *texture, const char *name, const char *source_path)
 {
 	char *dir = g_build_filename(g_get_user_cache_dir(), "atl", "window-icons", NULL);
-	char *file_name = g_strconcat(name, ".png", NULL);
+	char *icon_name = window_icon_cache_name(name, source_path);
+	if (!icon_name) {
+		g_free(dir);
+		return;
+	}
+	char *file_name = g_strconcat(icon_name, ".png", NULL);
 	char *path = g_build_filename(dir, file_name, NULL);
-	gboolean have_icon = icon_cache_current(path, source_path);
+	gboolean have_icon = g_file_test(path, G_FILE_TEST_IS_REGULAR);
 	if (!have_icon && g_mkdir_with_parents(dir, 0700) == 0)
 		have_icon = save_window_icon(texture, path);
 	if (have_icon) {
 		gtk_icon_theme_add_search_path(gtk_icon_theme_get_for_display(gtk_widget_get_display(GTK_WIDGET(window))), dir);
-		gtk_window_set_icon_name(window, name);
+		gtk_window_set_icon_name(window, icon_name);
 	}
 	g_free(path);
 	g_free(file_name);
+	g_free(icon_name);
 	g_free(dir);
 }
 
@@ -1139,6 +1156,7 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
 		(*env)->ExceptionDescribe(env);
 		(*env)->ExceptionClear(env);
 	}
+	appearance_app_ready();
 
 	if (d->apk_instrumentation_class) {
 		if (d->apk_main_activity_class) {

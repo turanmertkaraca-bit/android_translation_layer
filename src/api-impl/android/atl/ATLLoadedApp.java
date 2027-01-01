@@ -48,6 +48,8 @@ public final class ATLLoadedApp {
 	    "com.android.vending", "com.google.android.gms", "com.google.android.gsf")));
 	/* profiles already registered with VMRuntime.registerAppInfo(): loading a package twice must not duplicate them */
 	private static final Set<String> registered_profiles = new HashSet<>();
+	/* keys whose registerAppInfo() is in progress, so a concurrent load does not register them twice either */
+	private static final Set<String> registering_profiles = new HashSet<>();
 	private static boolean register_profile_warned;
 	private static ATLLoadedApp system_application;
 	private static volatile ATLLoadedApp primary_application;
@@ -405,21 +407,33 @@ public final class ATLLoadedApp {
 			return;
 		String key = profile + '\0' + String.join("\0", codePaths);
 		synchronized (registered_profiles) {
-			if (registered_profiles.contains(key))
+			if (registered_profiles.contains(key) || registering_profiles.contains(key))
 				return;
-			registered_profiles.add(key);
+			registering_profiles.add(key);
 		}
+		boolean registered = false;
+		boolean warn = false;
+		Throwable failure = null;
 		try {
 			dalvik.system.VMRuntime.registerAppInfo(profile, codePaths);
+			registered = true;
 		} catch (Throwable t) {
+			failure = t;
 			synchronized (registered_profiles) {
-				registered_profiles.remove(key);
-				if (register_profile_warned)
-					return;
-				register_profile_warned = true;
+				if (!register_profile_warned) {
+					register_profile_warned = true;
+					warn = true;
+				}
 			}
-			Slog.w(TAG, "registerAppInfo(" + profile + ") failed", t);
+		} finally {
+			synchronized (registered_profiles) {
+				registering_profiles.remove(key);
+				if (registered)
+					registered_profiles.add(key);
+			}
 		}
+		if (warn)
+			Slog.w(TAG, "registerAppInfo(" + profile + ") failed", failure);
 	}
 
 	/* like PackageParser.parseClusterPackage(): the manifest of each split, with the assets of the split, the base and
