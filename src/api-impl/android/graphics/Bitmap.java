@@ -4,6 +4,7 @@ import android.atl.annotation.Export;
 import android.os.Parcel;
 import android.os.Parcelable;
 import android.util.DisplayMetrics;
+import dalvik.system.VMRuntime;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.Buffer;
@@ -16,6 +17,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  * thread, so no GTK object is used for that. Each native pixel access holds the bitmap's lock (Android leaves the
  * order of accesses to the app; the lock keeps the memory consistent). GTK draws the bitmap with getTexture(): a
  * GdkTexture copied from the surface, kept until the pixels change (generation id).
+ * Read-only pixel access and compress read a decoded GdkTexture directly while there is no surface, so an
+ * untouched decoded bitmap never gets a cairo copy.
  */
 public final class Bitmap implements Parcelable {
 
@@ -128,7 +131,7 @@ public final class Bitmap implements Parcelable {
 
 	Bitmap(long texture, Config config) {
 		this(native_get_width(texture), native_get_height(texture), config);
-		this.texture = texture;
+		adoptTexture(texture);
 		this.textureGeneration = generationId;
 	}
 
@@ -283,7 +286,11 @@ public final class Bitmap implements Parcelable {
 	public static Bitmap createBitmap(Bitmap src) {
 		Bitmap bitmap = new Bitmap(src.width, src.height, src.config);
 		synchronized (src) {
-			bitmap.surface = native_copy_surface(src.getSurface(), src.config.cairo_format);
+			/* read the decoded texture directly instead of materializing a cairo surface on src */
+			if (src.surface != 0)
+				bitmap.adoptSurface(native_copy_surface(src.surface, src.config.cairo_format));
+			else
+				bitmap.adoptSurface(native_create_surface(src.texture, src.width, src.height, src.config.cairo_format));
 		}
 		bitmap.hasAlpha = src.hasAlpha;
 		bitmap.mutable = false;
@@ -336,6 +343,54 @@ public final class Bitmap implements Parcelable {
 		return ColorSpace.get(ColorSpace.Named.SRGB);
 	}
 
+	/* ART's GC cannot see the native pixel memory (GdkTexture / cairo image surface); account it so large
+	 * decoded images trigger GC before finalizers pile up. */
+	private static void accountNativeAllocation(long bytes) {
+		if (bytes > 0)
+			VMRuntime.getRuntime().registerNativeAllocation(bytes);
+	}
+
+	private static void accountNativeFree(long bytes) {
+		if (bytes > 0)
+			VMRuntime.getRuntime().registerNativeFree(bytes);
+	}
+
+	/* take ownership of a new GdkTexture or cairo surface and account its pixel memory; the field must be 0
+	 * and the caller holds the bitmap's lock (or the bitmap is not shared yet) */
+	private void adoptTexture(long newTexture) {
+		texture = newTexture;
+		accountNativeAllocation(newTexture != 0 ? native_get_texture_size(newTexture) : 0);
+	}
+
+	private void adoptSurface(long newSurface) {
+		surface = newSurface;
+		accountNativeAllocation(newSurface != 0 ? native_get_surface_size(newSurface) : 0);
+	}
+
+	/* free and unregister the owned native pixels; the caller holds the bitmap's lock */
+	private void releaseTexture() {
+		if (texture != 0) {
+			long bytes = native_get_texture_size(texture);
+			native_recycle(texture, 0);
+			texture = 0;
+			accountNativeFree(bytes);
+		}
+	}
+
+	private void releaseSurface() {
+		if (surface != 0) {
+			long bytes = native_get_surface_size(surface);
+			native_recycle(0, surface);
+			surface = 0;
+			accountNativeFree(bytes);
+		}
+	}
+
+	private void releaseNativePixels() {
+		releaseTexture();
+		releaseSurface();
+	}
+
 	/** @hide the GdkTexture GTK draws the bitmap with: the decoded image, or a copy of the surface's pixels */
 	@Export
 	public synchronized long getTexture() {
@@ -343,8 +398,8 @@ public final class Bitmap implements Parcelable {
 			return texture;
 		long surface = getSurface();
 		if (texture == 0 || textureGeneration != generationId) {
-			native_recycle(texture, 0);
-			texture = native_texture_from_surface(surface);
+			releaseTexture();
+			adoptTexture(native_texture_from_surface(surface));
 			textureGeneration = generationId;
 		}
 		return texture;
@@ -354,7 +409,7 @@ public final class Bitmap implements Parcelable {
 	@Export
 	public synchronized long getSurface() {
 		if (surface == 0)
-			surface = native_create_surface(texture, width, height, config.cairo_format);
+			adoptSurface(native_create_surface(texture, width, height, config.cairo_format));
 		return surface;
 	}
 
@@ -383,9 +438,7 @@ public final class Bitmap implements Parcelable {
 	@Export
 	public void recycle() {
 		synchronized (this) {
-			native_recycle(texture, surface);
-			texture = 0;
-			surface = 0;
+			releaseNativePixels();
 		}
 		recycled = true;
 		notifyPixelsChanged();
@@ -398,7 +451,9 @@ public final class Bitmap implements Parcelable {
 	// used by BitmapFactory to satify Options.inBitmap if set
 	void transferFrom(Bitmap src) {
 		boolean textureValid = src.textureGeneration == src.generationId;
-		native_recycle(this.texture, this.surface);
+		releaseNativePixels();
+		/* src's native pixel allocations stay registered with ART and become this bitmap's; src's fields
+		 * are cleared so its recycle()/finalize() will not free or unregister them again */
 		this.texture = src.texture;
 		this.surface = src.surface;
 		this.width = src.width;
@@ -543,7 +598,9 @@ public final class Bitmap implements Parcelable {
 			bitmap.setPixels(colors, 0, width, 0, 0, width, height);
 		} else {
 			synchronized (this) {
-				bitmap.surface = native_copy_surface(getSurface(), config.cairo_format);
+				bitmap.adoptSurface(surface != 0
+					? native_copy_surface(surface, config.cairo_format)
+					: native_create_surface(texture, width, height, config.cairo_format));
 			}
 			bitmap.hasAlpha = hasAlpha;
 		}
@@ -567,7 +624,19 @@ public final class Bitmap implements Parcelable {
 			return; // nothing to do
 		checkPixelsAccess(x, y, width, height, offset, stride, pixels);
 		synchronized (this) {
-			native_get_pixels(getSurface(), pixels, offset, stride, x, y, width, height);
+			if (surface != 0) {
+				native_get_pixels(surface, pixels, offset, stride, x, y, width, height);
+			} else if (texture != 0) {
+				/* read straight from the decoded texture, without materializing a cairo surface */
+				native_get_pixels_texture(texture, pixels, offset, stride, x, y, width, height, config.cairo_format);
+			} else {
+				/* no pixels allocated yet: transparent (opaque black for RGB_565's RGB24 surface) */
+				int blank = config.cairo_format == /*CAIRO_FORMAT_RGB24*/ 1 ? 0xff000000 : 0;
+				for (int row = 0; row < height; row++) {
+					int base = offset + row * stride;
+					java.util.Arrays.fill(pixels, base, base + width, blank);
+				}
+			}
 		}
 	}
 
@@ -636,7 +705,13 @@ public final class Bitmap implements Parcelable {
 		checkPixelAccess(x, y);
 		int[] pixels = new int[1];
 		synchronized (this) {
-			native_get_pixels(getSurface(), pixels, 0, 1, x, y, 1, 1);
+			if (surface != 0) {
+				native_get_pixels(surface, pixels, 0, 1, x, y, 1, 1);
+			} else if (texture != 0) {
+				native_get_pixels_texture(texture, pixels, 0, 1, x, y, 1, 1, config.cairo_format);
+			} else {
+				pixels[0] = config.cairo_format == /*CAIRO_FORMAT_RGB24*/ 1 ? 0xff000000 : 0;
+			}
 		}
 		return pixels[0];
 	}
@@ -651,7 +726,10 @@ public final class Bitmap implements Parcelable {
 			System.exit(1);
 		}
 		synchronized (this) {
-			native_copy_to_buffer(getSurface(), buffer, rawMemoryFormat(), getRowBytes());
+			if (surface == 0 && texture != 0)
+				native_copy_texture_to_buffer(texture, buffer, rawMemoryFormat(), getRowBytes());
+			else
+				native_copy_to_buffer(getSurface(), buffer, rawMemoryFormat(), getRowBytes());
 		}
 		buffer.position(buffer.position() + getByteCount());
 	}
@@ -820,7 +898,10 @@ public final class Bitmap implements Parcelable {
 		/* AOSP's nativeCompress() writes to the stream and returns false when that fails */
 		byte[] data;
 		synchronized (this) {
-			data = native_compress_surface(getSurface(), format.nativeInt, quality);
+			if (surface == 0 && texture != 0)
+				data = native_compress(texture, format.nativeInt, quality);
+			else
+				data = native_compress_surface(getSurface(), format.nativeInt, quality);
 		}
 		if (data == null)
 			return false;
@@ -856,9 +937,7 @@ public final class Bitmap implements Parcelable {
 		if (height * stride > allocation)
 			throw new IllegalArgumentException("Bitmap not large enough to support new configuration");
 		synchronized (this) {
-			native_recycle(texture, surface);
-			texture = 0;
-			surface = 0;
+			releaseNativePixels();
 		}
 		this.allocationByteCount = allocation;
 		this.width = width;
@@ -937,13 +1016,17 @@ public final class Bitmap implements Parcelable {
 	private static native long native_create_surface(long texture, int width, int height, int cairo_format);
 	private static native long native_texture_from_surface(long surface);
 	private static native long native_copy_surface(long surface, int cairo_format);
+	private static native long native_get_texture_size(long texture);
+	private static native long native_get_surface_size(long surface);
 	private static native int native_get_width(long texture);
 	private static native int native_get_height(long texture);
 	private static native void native_erase_color(long surface, int color);
 	private static native void native_recycle(long texture, long surface);
 	static native boolean native_is_opaque(long texture);
 	private static native void native_get_pixels(long surface, int[] pixels, int offset, int stride, int x, int y, int width, int height);
+	private static native void native_get_pixels_texture(long texture, int[] pixels, int offset, int stride, int x, int y, int width, int height, int cairo_format);
 	private static native void native_copy_to_buffer(long surface, Buffer buffer, int memory_format, int stride);
+	private static native void native_copy_texture_to_buffer(long texture, Buffer buffer, int memory_format, int stride);
 	private static native byte[] native_compress(long texture, int format, int quality);
 	private static native byte[] native_compress_surface(long surface, int format, int quality);
 	private static native void native_set_pixels(long surface, int[] pixels, int offset, int stride, int x, int y, int width, int height);
