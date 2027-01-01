@@ -42,6 +42,8 @@ JNIEXPORT void JNICALL Java_android_view_ViewGroup_native_1addView(JNIEnv *env, 
 
 	GtkWidget *child_wrapper = gtk_widget_get_parent(GTK_WIDGET(_PTR(child)));
 	gtk_widget_insert_before(child_wrapper, parent, iter);
+	/* a custom drawn parent recorded its children in its cached draw */
+	wrapper_widget_invalidate_draw_cache_for_widget(parent);
 	/* GTK only adds the parent's INSENSITIVE state on reparenting, it never clears it. A view moved
 	 * out of an insensitive (INVISIBLE) container would stay untouchable, so recompute the state. */
 	if (gtk_widget_get_sensitive(child_wrapper) && gtk_widget_is_sensitive(parent) && !gtk_widget_is_sensitive(child_wrapper)) {
@@ -52,6 +54,7 @@ JNIEXPORT void JNICALL Java_android_view_ViewGroup_native_1addView(JNIEnv *env, 
 
 JNIEXPORT void JNICALL Java_android_view_ViewGroup_native_1removeView(JNIEnv *env, jobject this, jlong widget, jlong child)
 {
+	wrapper_widget_invalidate_draw_cache_for_widget(GTK_WIDGET(_PTR(widget)));
 	gtk_widget_unparent(gtk_widget_get_parent(GTK_WIDGET(_PTR(child))));
 }
 
@@ -107,5 +110,6 @@ JNIEXPORT void JNICALL Java_android_view_ViewGroup_native_1setClipChildren(JNIEn
 {
 	WrapperWidget *wrapper = WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr))));
 	wrapper->clip_children = clip_children;
+	wrapper_widget_invalidate_draw_cache(wrapper);
 	gtk_widget_queue_draw(GTK_WIDGET(wrapper));
 }

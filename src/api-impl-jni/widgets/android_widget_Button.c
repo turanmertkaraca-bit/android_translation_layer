@@ -40,6 +40,7 @@ JNIEXPORT void JNICALL Java_android_widget_Button_native_1setText(JNIEnv *env, j
 	char *nativeText = atl_jstring_to_utf8(env, text);
 	atl_safe_gtk_label_set_text(box_get_label(env, gtk_button_get_child(button)), nativeText ?: "");
 	g_free(nativeText);
+	wrapper_widget_invalidate_draw_cache_for_widget(GTK_WIDGET(button));
 }
 
 JNIEXPORT void JNICALL Java_android_widget_Button_native_1setTextSize(JNIEnv *env, jobject this, jlong widget_ptr, jfloat size)
@@ -52,6 +53,7 @@ JNIEXPORT void JNICALL Java_android_widget_Button_native_1setTextSize(JNIEnv *en
 	pango_attr_list_change(attrs, pango_attr_size_new_absolute(size * PANGO_SCALE));
 	gtk_label_set_attributes(label, attrs);
 	pango_attr_list_unref(attrs);
+	wrapper_widget_invalidate_draw_cache_for_widget(GTK_WIDGET(button));
 }
 
 static void clicked_cb(GtkWidget *button, gpointer user_data)

@@ -1094,14 +1094,19 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1setPadding(JNIEnv *env, jo
 		gtk_style_context_remove_provider(style_context, GTK_STYLE_PROVIDER(old_provider));
 	gtk_style_context_add_provider(style_context, GTK_STYLE_PROVIDER(css_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
 	g_object_set_data(G_OBJECT(widget), "padding_style_provider", css_provider);
+	wrapper_widget_invalidate_draw_cache_for_widget(widget);
 }
 
 JNIEXPORT void JNICALL Java_android_view_View_native_1setVisibility(JNIEnv *env, jobject this, jlong widget_ptr, jint visibility, jfloat alpha, jboolean sensitive)
 {
 	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
 	GtkWidget *wrapper_widget = gtk_widget_get_parent(widget);
-	if (wrapper_widget && WRAPPER_IS_WIDGET(wrapper_widget))
+	if (wrapper_widget && WRAPPER_IS_WIDGET(wrapper_widget)) {
 		WRAPPER_WIDGET(wrapper_widget)->gone = visibility == android_view_View_GONE;
+		/* visibility and opacity are applied around the wrapper's snapshot; a parent that recorded this wrapper
+		 * in its cached draw has to record its new state */
+		wrapper_widget_invalidate_ancestor_draw_caches(WRAPPER_WIDGET(wrapper_widget));
+	}
 
 	atl_safe_gtk_widget_set_visible(wrapper_widget, visibility != android_view_View_GONE);
 	gtk_widget_set_opacity(wrapper_widget, (visibility != android_view_View_INVISIBLE) * alpha);
@@ -1310,6 +1315,12 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1layout(JNIEnv *env, jobjec
 	int width = r - l;
 	int height = b - t;
 	WrapperWidget *wrapper = WRAPPER_WIDGET(widget);
+	/* A size change changes what the view draws; a position or transform change is applied by GTK around the
+	 * cached draw, but the ancestors have this wrapper's old placement in their cached snapshot. */
+	if (!wrapper->laid_out || wrapper->real_width != width || wrapper->real_height != height)
+		wrapper_widget_invalidate_draw_cache(wrapper);
+	else
+		wrapper_widget_invalidate_ancestor_draw_caches(wrapper);
 	wrapper->laid_out = TRUE;
 	if (wrapper->real_width != width || wrapper->real_height != height) {
 		wrapper->real_width = width;
@@ -1381,6 +1392,9 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1layout(JNIEnv *env, jobjec
 JNIEXPORT void JNICALL Java_android_view_View_native_1requestLayout(JNIEnv *env, jobject this, jlong widget_ptr)
 {
 	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
+	/* native widgets change their content (text, style, ...) and request a layout instead of invalidating
+	 * first; their own and their ancestors' cached draws must not keep the old output */
+	wrapper_widget_invalidate_draw_cache_for_widget(widget);
 
 	atl_safe_gtk_widget_queue_resize(widget);
 }
@@ -1399,6 +1413,7 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1setBackgroundColor(JNIEnv 
 		Java_android_view_View_native_1setBackgroundDrawable(env, this, widget_ptr, background ? _GET_LONG_FIELD(background, "paintable") : 0);
 		return;
 	}
+	wrapper_widget_invalidate_draw_cache_for_widget(widget);
 	char *css_string = g_markup_printf_escaped("* { background-image: none; background-color: #%06x%02x; }", color & 0xFFFFFF, (color >> 24) & 0xFF);
 	GtkCssProvider *css_provider = atl_get_css_provider(css_string);
 	g_free(css_string);
@@ -1436,6 +1451,8 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1setClipBounds(JNIEnv *env,
 	WrapperWidget *wrapper = WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr))));
 	wrapper->has_clip_bounds = enabled;
 	wrapper->clip_bounds = GRAPHENE_RECT_INIT(left, top, right - left, bottom - top);
+	/* the clip is applied outside the cached content; ancestors must not keep their snapshot of it */
+	wrapper_widget_invalidate_ancestor_draw_caches(wrapper);
 	gtk_widget_queue_draw(GTK_WIDGET(wrapper));
 }
 
@@ -1464,6 +1481,7 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1setBackgroundDrawable(JNIE
 		gtk_style_context_add_provider(style_context, GTK_STYLE_PROVIDER(css_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
 		g_object_set_data(G_OBJECT(widget), "background_style_provider", css_provider);
 	}
+	wrapper_widget_invalidate_draw_cache_for_widget(widget);
 	if (paintable)
 		widget_set_needs_allocation(widget);
 }
@@ -1564,6 +1582,7 @@ JNIEXPORT jboolean JNICALL Java_android_view_View_native_1getMatrix(JNIEnv *env,
 
 JNIEXPORT void JNICALL Java_android_view_View_native_1queueAllocate(JNIEnv *env, jobject this, jlong widget_ptr)
 {
+	wrapper_widget_invalidate_draw_cache_for_widget(GTK_WIDGET(_PTR(widget_ptr)));
 	atl_safe_gtk_widget_queue_allocate(GTK_WIDGET(_PTR(widget_ptr)));
 }
 
@@ -1663,6 +1682,7 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1addClass(JNIEnv *env, jobj
 
 	const char *class_name = (*env)->GetStringUTFChars(env, class_name_jstr, NULL);
 	gtk_widget_add_css_class(widget, class_name);
+	wrapper_widget_invalidate_draw_cache_for_widget(widget);
 
 	(*env)->ReleaseStringUTFChars(env, class_name_jstr, class_name);
 }
@@ -1673,6 +1693,7 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1removeClass(JNIEnv *env, j
 
 	const char *class_name = (*env)->GetStringUTFChars(env, class_name_jstr, NULL);
 	gtk_widget_remove_css_class(widget, class_name);
+	wrapper_widget_invalidate_draw_cache_for_widget(widget);
 
 	(*env)->ReleaseStringUTFChars(env, class_name_jstr, class_name);
 }
@@ -1691,6 +1712,7 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1addClasses(JNIEnv *env, jo
 
 		(*env)->ReleaseStringUTFChars(env, class_name_jstr, class_name);
 	}
+	wrapper_widget_invalidate_draw_cache_for_widget(widget);
 }
 
 JNIEXPORT void JNICALL Java_android_view_View_native_1removeClasses(JNIEnv *env, jobject this, jlong widget_ptr, jobjectArray class_names_jarray)
@@ -1707,6 +1729,7 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1removeClasses(JNIEnv *env,
 
 		(*env)->ReleaseStringUTFChars(env, class_name_jstr, class_name);
 	}
+	wrapper_widget_invalidate_draw_cache_for_widget(widget);
 }
 
 /* Widgets that take the focus themselves (buttons, entries) are left alone, and so is a wrapper

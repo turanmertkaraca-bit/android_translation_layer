@@ -74,6 +74,7 @@ JNIEXPORT void JNICALL Java_android_widget_CompoundButton_native_1setText(JNIEnv
 	char *nativeText = atl_jstring_to_utf8(env, text);
 	gtk_label_set_text(label, nativeText ?: "");
 	g_free(nativeText);
+	wrapper_widget_invalidate_draw_cache_for_widget(GTK_WIDGET(label));
 }
 
 #define CSS_RGBA(color) ((color) >> 16) & 0xFF, ((color) >> 8) & 0xFF, (color) & 0xFF, (((color) >> 24) & 0xFF) / 255.0
@@ -107,6 +108,7 @@ JNIEXPORT void JNICALL Java_android_widget_CompoundButton_native_1setSwitchColor
 	}
 	gtk_widget_add_css_class(switcher, css_class);
 	g_free(css_class);
+	wrapper_widget_invalidate_draw_cache_for_widget(GTK_WIDGET(_PTR(widget_ptr)));
 }
 
 JNIEXPORT jboolean JNICALL Java_android_widget_CompoundButton_native_1hideSwitch(JNIEnv *env, jobject this, jlong widget_ptr)
@@ -115,5 +117,6 @@ JNIEXPORT jboolean JNICALL Java_android_widget_CompoundButton_native_1hideSwitch
 	if (!GTK_IS_SWITCH(switcher))
 		return JNI_FALSE;
 	gtk_widget_set_visible(switcher, FALSE);
+	wrapper_widget_invalidate_draw_cache_for_widget(GTK_WIDGET(_PTR(widget_ptr)));
 	return JNI_TRUE;
 }
