@@ -429,8 +429,11 @@ static enum titlebar_kind titlebar_kind(void)
 }
 
 /* The icon name must fit into NAME_MAX together with "-<32 hex>.png" and save_window_icon()'s temporary suffix
- * ".<pid>.<monotonic>.<random>.tmp". */
+ * ".<pid>.<monotonic>.<random>.tmp" (160 + 1 + 32 + 4 + 1 + 10 + 1 + 19 + 1 + 10 + 4 = 243 <= 255). */
 #define WINDOW_ICON_BASE_MAX 160
+/* another process may still be using a cache file of the same base: only prune files older than these */
+#define WINDOW_ICON_TEMP_STALE_SECONDS 60
+#define WINDOW_ICON_STALE_SECONDS      (60 * 60)
 
 /* the package name part of the cache file name: no path separators or glob characters, and short enough */
 static char *window_icon_cache_base(const char *name)
@@ -446,13 +449,16 @@ static char *window_icon_cache_base(const char *name)
 	return base;
 }
 
-/* The cache name includes a hash of the source path and its stat identity, so the APK-extracted icon, the
- * ATL_APP_ICON image and a changed source file each get their own PNG instead of reusing one by package name. */
-static char *window_icon_cache_name(const char *base, const char *source_path)
+/* The cache name includes a hash of the original (unsanitized, untruncated) package name, the source path and
+ * its stat identity, so the APK-extracted icon, the ATL_APP_ICON image, a changed source file, and packages
+ * whose sanitized/truncated cache bases collide each get their own PNG instead of reusing one. */
+static char *window_icon_cache_name(const char *base, const char *name, const char *source_path)
 {
-	if (!base || !*base || !source_path || !*source_path)
+	if (!base || !*base || !name || !*name || !source_path || !*source_path)
 		return NULL;
-	GString *identity = g_string_new(source_path);
+	GString *identity = g_string_new(name);
+	g_string_append_c(identity, '\n');
+	g_string_append(identity, source_path);
 	GStatBuf st;
 	if (g_stat(source_path, &st) == 0)
 		g_string_append_printf(identity, "|dev=%" G_GUINT64_FORMAT "|ino=%" G_GUINT64_FORMAT "|size=%" G_GINT64_FORMAT
@@ -469,34 +475,80 @@ static char *window_icon_cache_name(const char *base, const char *source_path)
 	return icon_name;
 }
 
-/* keep only the current icon and remove older hashed files and interrupted temporary files of the same base */
+/* save_window_icon()'s temporary suffix: .<pid>.<monotonic>.<random>.tmp */
+static gboolean window_icon_temp_suffix(const char *suffix)
+{
+	if (*suffix != '.')
+		return FALSE;
+	for (int part = 0; part < 3; part++) {
+		const char *digits = suffix + 1;
+		if (!g_ascii_isdigit(*digits))
+			return FALSE;
+		while (g_ascii_isdigit(*digits))
+			digits++;
+		if (part < 2 && *digits != '.')
+			return FALSE;
+		suffix = digits;
+	}
+	return !strcmp(suffix, ".tmp");
+}
+
+static gboolean window_icon_file_older_than(const char *path, gint64 max_age_seconds)
+{
+	GStatBuf st;
+	if (g_stat(path, &st) != 0)
+		return FALSE;
+	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+	return now - (gint64)st.st_mtime > max_age_seconds;
+}
+
+/* keep only the current icon and remove older hashed files and interrupted temporary files of the same base;
+ * files modified recently are left alone so another process using the same base keeps its icon/temp file */
 static void prune_window_icon_cache(const char *dir_path, const char *base, const char *keep_file_name)
 {
 	GDir *dir = g_dir_open(dir_path, 0, NULL);
 	if (!dir)
 		return;
 	char *hashed_prefix = g_strdup_printf("%s-", base);
-	char *legacy_tmp_prefix = g_strdup_printf("%s.png.", base);
+	char *legacy_name = g_strconcat(base, ".png", NULL);
+	size_t hashed_prefix_len = strlen(hashed_prefix);
+	size_t legacy_name_len = strlen(legacy_name);
 	const char *entry;
 	while ((entry = g_dir_read_name(dir))) {
 		if (keep_file_name && !strcmp(entry, keep_file_name))
 			continue;
-		gboolean stale = FALSE;
-		if (g_str_has_prefix(entry, hashed_prefix)) {
-			/* <base>-<hash>.png, and an interrupted <base>-<hash>.png.<pid>.<time>.<rand>.tmp */
-			if (g_str_has_suffix(entry, ".png") || g_str_has_suffix(entry, ".tmp"))
-				stale = TRUE;
-		} else if (g_str_has_prefix(entry, legacy_tmp_prefix) && g_str_has_suffix(entry, ".tmp")) {
+		gboolean stale_png = FALSE;
+		gboolean stale_tmp = FALSE;
+		if (!strcmp(entry, legacy_name)) {
+			/* the former <base>.png cache file */
+			stale_png = TRUE;
+		} else if (g_str_has_prefix(entry, legacy_name) && window_icon_temp_suffix(entry + legacy_name_len)) {
 			/* an interrupted temporary file of the former <base>.png cache file */
-			stale = TRUE;
+			stale_tmp = TRUE;
+		} else if (g_str_has_prefix(entry, hashed_prefix)) {
+			const char *rest = entry + hashed_prefix_len;
+			gboolean is_hash = strlen(rest) >= 32;
+			for (int i = 0; is_hash && i < 32; i++) {
+				if (!g_ascii_isxdigit(rest[i]))
+					is_hash = FALSE;
+			}
+			if (is_hash) {
+				rest += 32;
+				if (!strcmp(rest, ".png"))
+					stale_png = TRUE;
+				else if (g_str_has_prefix(rest, ".png") && window_icon_temp_suffix(rest + 4))
+					stale_tmp = TRUE;
+			}
 		}
-		if (!stale)
+		if (!stale_png && !stale_tmp)
 			continue;
 		char *path = g_build_filename(dir_path, entry, NULL);
-		g_unlink(path);
+		gint64 max_age = stale_tmp ? WINDOW_ICON_TEMP_STALE_SECONDS : WINDOW_ICON_STALE_SECONDS;
+		if (window_icon_file_older_than(path, max_age))
+			g_unlink(path);
 		g_free(path);
 	}
-	g_free(legacy_tmp_prefix);
+	g_free(legacy_name);
 	g_free(hashed_prefix);
 	g_dir_close(dir);
 }
@@ -518,7 +570,7 @@ static void set_window_icon_name(GtkWindow *window, GdkTexture *texture, const c
 {
 	char *dir = g_build_filename(g_get_user_cache_dir(), "atl", "window-icons", NULL);
 	char *base = window_icon_cache_base(name);
-	char *icon_name = window_icon_cache_name(base, source_path);
+	char *icon_name = window_icon_cache_name(base, name, source_path);
 	if (!icon_name) {
 		g_free(base);
 		g_free(dir);
@@ -527,17 +579,13 @@ static void set_window_icon_name(GtkWindow *window, GdkTexture *texture, const c
 	char *file_name = g_strconcat(icon_name, ".png", NULL);
 	char *path = g_build_filename(dir, file_name, NULL);
 	gboolean have_icon = g_file_test(path, G_FILE_TEST_IS_REGULAR);
-	gboolean wrote_icon = FALSE;
-	if (!have_icon && g_mkdir_with_parents(dir, 0700) == 0) {
+	if (!have_icon && g_mkdir_with_parents(dir, 0700) == 0)
 		have_icon = save_window_icon(texture, path);
-		wrote_icon = have_icon;
-	}
 	if (have_icon) {
 		gtk_icon_theme_add_search_path(gtk_icon_theme_get_for_display(gtk_widget_get_display(GTK_WIDGET(window))), dir);
 		gtk_window_set_icon_name(window, icon_name);
 	}
-	if (wrote_icon)
-		prune_window_icon_cache(dir, base, file_name);
+	prune_window_icon_cache(dir, base, file_name);
 	g_free(path);
 	g_free(file_name);
 	g_free(icon_name);
