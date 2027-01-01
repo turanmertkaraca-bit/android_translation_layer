@@ -299,21 +299,21 @@ static GdkTexture *decode_webp(const guint8 *data, gsize size, const WebPInfo *i
 		config.options.scaled_height = height;
 	}
 	if (info->has_alpha) {
-		config.output_buffer.colorspace = MODE_rgbA;
+		config.output.colorspace = MODE_rgbA;
 		format = GDK_MEMORY_R8G8B8A8_PREMULTIPLIED;
 	} else {
-		config.output_buffer.colorspace = MODE_RGB;
+		config.output.colorspace = MODE_RGB;
 		format = GDK_MEMORY_R8G8B8;
 	}
 	guint8 *pixels = g_try_malloc(pixel_size);
 	if (!pixels)
 		return NULL;
-	config.output_buffer.is_external_memory = 1;
-	config.output_buffer.width = width;
-	config.output_buffer.height = height;
-	config.output_buffer.u.RGBA.rgba = pixels;
-	config.output_buffer.u.RGBA.stride = (int)stride;
-	config.output_buffer.u.RGBA.size = pixel_size;
+	config.output.is_external_memory = 1;
+	config.output.width = width;
+	config.output.height = height;
+	config.output.u.RGBA.rgba = pixels;
+	config.output.u.RGBA.stride = (int)stride;
+	config.output.u.RGBA.size = pixel_size;
 	if (WebPDecode(data, size, &config) != VP8_STATUS_OK) {
 		g_free(pixels);
 		return NULL;
