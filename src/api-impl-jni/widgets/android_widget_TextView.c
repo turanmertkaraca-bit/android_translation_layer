@@ -384,6 +384,8 @@ struct _AtlCompoundDrawable {
 	GtkWidget parent_instance;
 	GdkPaintable *paintable; // of the drawable, for its invalidations
 	jobject drawable; // global reference to the android.graphics.drawable.Drawable
+	jobject canvas; // cached GskCanvas wrapper, its snapshot pointer is updated for each draw
+	gboolean canvas_in_use;
 	int width;
 	int height;
 };
@@ -409,16 +411,35 @@ static void atl_compound_drawable_snapshot(GtkWidget *widget, GtkSnapshot *snaps
 		gtk_snapshot_translate(snapshot, &GRAPHENE_POINT_INIT(0, (gtk_widget_get_height(widget) - self->height) / 2));
 	else
 		gtk_snapshot_translate(snapshot, &GRAPHENE_POINT_INIT((gtk_widget_get_width(widget) - self->width) / 2, 0));
-	jobject canvas = J_new__GskCanvas(env, _INTPTR(snapshot));
-	J__Drawable__draw(env, self->drawable, canvas);
-	if ((*env)->ExceptionCheck(env)) {
-		(*env)->ExceptionDescribe(env);
-		(*env)->ExceptionClear(env);
+	if (!self->canvas) {
+		jobject created = J_new__GskCanvas(env, 0);
+		if (created) {
+			self->canvas = _REF(created);
+			(*env)->DeleteLocalRef(env, created);
+		}
 	}
-	J__GskCanvas__finishRecording(env, canvas, self->drawable);
-	if ((*env)->ExceptionCheck(env)) {
-		(*env)->ExceptionDescribe(env);
-		(*env)->ExceptionClear(env);
+	gboolean cached = self->canvas && !self->canvas_in_use;
+	jobject canvas;
+	if (cached) {
+		canvas = self->canvas;
+		self->canvas_in_use = TRUE;
+	} else {
+		canvas = J_new__GskCanvas(env, 0);
+	}
+	if (canvas) {
+		atl_gsk_canvas_set_snapshot(env, canvas, snapshot);
+		J__Drawable__draw(env, self->drawable, canvas);
+		if ((*env)->ExceptionCheck(env)) {
+			(*env)->ExceptionDescribe(env);
+			(*env)->ExceptionClear(env);
+		}
+		J__GskCanvas__finishRecording(env, canvas, self->drawable);
+		if ((*env)->ExceptionCheck(env)) {
+			(*env)->ExceptionDescribe(env);
+			(*env)->ExceptionClear(env);
+		}
+		if (cached)
+			self->canvas_in_use = FALSE;
 	}
 	gtk_snapshot_restore(snapshot);
 	(*env)->PopLocalFrame(env, NULL);
@@ -428,7 +449,13 @@ static void compound_drawable_set(AtlCompoundDrawable *self, jobject drawable);
 
 static void atl_compound_drawable_dispose(GObject *object)
 {
-	compound_drawable_set(ATL_COMPOUND_DRAWABLE(object), NULL);
+	AtlCompoundDrawable *self = ATL_COMPOUND_DRAWABLE(object);
+	compound_drawable_set(self, NULL);
+	if (self->canvas) {
+		JNIEnv *env = get_jni_env();
+		_UNREF(self->canvas);
+		self->canvas = NULL;
+	}
 	G_OBJECT_CLASS(atl_compound_drawable_parent_class)->dispose(object);
 }
 

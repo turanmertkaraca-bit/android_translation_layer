@@ -80,8 +80,12 @@ void atl_safe_gtk_widget_queue_resize(GtkWidget *widget);
 /* Cached GtkCssProvider for generated widget CSS (main thread only): per-widget CSS providers are created
  * for every color/typeface/padding/background change and would re-parse the same few strings constantly. */
 GtkCssProvider *atl_get_css_provider(const char *css);
+typedef void (*AtlMainThreadFunc)(gpointer data);
+void atl_call_on_main_thread(AtlMainThreadFunc func, gpointer data);
 void atl_unref_on_main_thread(gpointer object);
 void atl_paintable_invalidate(GdkPaintable *paintable, gboolean size);
+void atl_paintable_invalidate_deferred(GdkPaintable *paintable, gboolean contents, gboolean size);
+void atl_gsk_canvas_set_snapshot(JNIEnv *env, jobject canvas, GdkSnapshot *snapshot);
 PangoContext *atl_pango_context(void);
 
 /* What render and worker threads need of GTK's display (doc/threading.md): taken on the main thread once the window

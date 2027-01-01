@@ -1183,8 +1183,8 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1setAnimating(JNIEnv *env, 
 	wrapper_widget_set_animating(WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr)))), animating);
 }
 
-/* called from View.finalize(), on the FinalizerDaemon thread */
-static gboolean release_wrapper(gpointer data)
+/* called from View.finalize(), on the FinalizerDaemon thread (through the main-thread queue) */
+static void release_wrapper(gpointer data)
 {
 	WrapperWidget *wrapper = WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(data)));
 	JNIEnv *env = get_jni_env();
@@ -1192,7 +1192,6 @@ static gboolean release_wrapper(gpointer data)
 		_WEAK_UNREF(wrapper->jobj);
 	wrapper->jobj = NULL;
 	g_object_unref(wrapper);
-	return G_SOURCE_REMOVE;
 }
 
 /* called from the finalizer: the view is gone, so drop its weak reference on the main thread along
@@ -1200,7 +1199,7 @@ static gboolean release_wrapper(gpointer data)
  * tree is read on the main thread only, the wrapper keeps the widget until then */
 JNIEXPORT void JNICALL Java_android_view_View_native_1destructor(JNIEnv *env, jobject this, jlong widget_ptr)
 {
-	g_idle_add(release_wrapper, _PTR(widget_ptr));
+	atl_call_on_main_thread(release_wrapper, _PTR(widget_ptr));
 }
 
 #define MEASURE_SPEC_UNSPECIFIED ((int)(0u << 30))
