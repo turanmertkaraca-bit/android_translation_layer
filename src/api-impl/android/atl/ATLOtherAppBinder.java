@@ -6,6 +6,7 @@ import android.os.Parcel;
 import android.os.RemoteException;
 import android.util.Slog;
 import java.io.FileDescriptor;
+import java.lang.ref.WeakReference;
 import java.util.ArrayDeque;
 import java.util.WeakHashMap;
 
@@ -19,8 +20,10 @@ import java.util.WeakHashMap;
  */
 final class ATLOtherAppBinder implements IBinder {
 	private static final String TAG = "ATLOtherAppBinder";
-	/* one per binder, like the BinderProxy of a handle: the order holds for all connections to the service */
-	private static final WeakHashMap<IBinder, ATLOtherAppBinder> wrappers = new WeakHashMap<>();
+	/* One per binder, like the BinderProxy of a handle: the order holds for all connections to the service.
+	 * The key and the value are both weak: the wrapper holds its binder strongly, so a strong value would
+	 * keep the key reachable through the map and the entry would never be collected. */
+	private static final WeakHashMap<IBinder, WeakReference<ATLOtherAppBinder>> wrappers = new WeakHashMap<>();
 
 	private final IBinder binder;
 	private final ArrayDeque<Runnable> oneway = new ArrayDeque<>();
@@ -34,9 +37,12 @@ final class ATLOtherAppBinder implements IBinder {
 		if (binder == null)
 			return null;
 		synchronized (wrappers) {
-			ATLOtherAppBinder w = wrappers.get(binder);
-			if (w == null)
-				wrappers.put(binder, w = new ATLOtherAppBinder(binder));
+			WeakReference<ATLOtherAppBinder> ref = wrappers.get(binder);
+			ATLOtherAppBinder w = ref != null ? ref.get() : null;
+			if (w == null) {
+				w = new ATLOtherAppBinder(binder);
+				wrappers.put(binder, new WeakReference<>(w));
+			}
 			return w;
 		}
 	}
