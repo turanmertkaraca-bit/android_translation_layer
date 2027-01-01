@@ -37,6 +37,7 @@ import android.os.Environment;
 import android.os.UserHandle;
 import android.util.AndroidException;
 import android.util.DisplayMetrics;
+import android.util.Log;
 import android.util.Slog;
 import java.io.File;
 import java.util.*;
@@ -2077,7 +2078,8 @@ public class PackageManager {
 		}
 		for (PackageParser.Activity activity : pkg.activities) {
 			for (PackageParser.IntentInfo intent : activity.intents) {
-				Slog.d(TAG, intent.toString());
+				if (Log.isLoggable(TAG, Log.DEBUG))
+					Slog.d(TAG, intent.toString());
 				if (intent.hasCategory("android.intent.category.LAUNCHER")) {
 					return new Intent("android.intent.action.MAIN", null).setComponent(new ComponentName(packageName, activity.className));
 				}

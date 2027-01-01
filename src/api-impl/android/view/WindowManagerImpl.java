@@ -5,6 +5,7 @@ import android.graphics.Rect;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.util.Log;
 import android.util.Slog;
 
 public class WindowManagerImpl implements WindowManager, ViewManager {
@@ -155,7 +156,8 @@ public class WindowManagerImpl implements WindowManager, ViewManager {
 
 	@Override
 	public void addView(View view, android.view.ViewGroup.LayoutParams params) {
-		Slog.v(TAG, "addView(" + view + ", " + params + ") called");
+		if (Log.isLoggable(TAG, Log.VERBOSE))
+			Slog.v(TAG, "addView(" + view + ", " + params + ") called");
 		view.setLayoutParams(params);
 		WindowViewParent windowParent = new WindowViewParent();
 		windowParent.root = view;
@@ -190,7 +192,8 @@ public class WindowManagerImpl implements WindowManager, ViewManager {
 
 	@Override
 	public void updateViewLayout(View view, android.view.ViewGroup.LayoutParams params) {
-		Slog.v(TAG, "updateViewLayout(" + view + ", " + params + ") called");
+		if (Log.isLoggable(TAG, Log.VERBOSE))
+			Slog.v(TAG, "updateViewLayout(" + view + ", " + params + ") called");
 		view.setLayoutParams(params);
 		/* as on AOSP (ViewRootImpl.setLayoutParams() -> scheduleTraversals()), the window is measured
 		 * and placed later, not within this call: Compose's popups call it from their own layout pass,

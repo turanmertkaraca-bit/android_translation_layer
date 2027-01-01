@@ -3,6 +3,7 @@ package android.atl;
 import android.content.ContentProvider;
 import android.content.Context;
 import android.content.pm.PackageParser;
+import android.util.Log;
 import android.util.Slog;
 import java.util.Objects;
 
@@ -35,7 +36,8 @@ public final class ATLProvider {
 		}
 		this.triedLoading = true;
 		ContentProvider contentProvider = null;
-		Slog.d(TAG, "Loading content provider " + this.provider.info.authority + "(" + this.provider.className + ")");
+		if (Log.isLoggable(TAG, Log.DEBUG))
+			Slog.d(TAG, "Loading content provider " + this.provider.info.authority + "(" + this.provider.className + ")");
 		try {
 			/* ActivityThread.installProvider(): the app's AppComponentFactory, with the class loader of the app's context
 			 * or of its split's context */

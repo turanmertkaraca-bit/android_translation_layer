@@ -8,6 +8,7 @@ import android.content.pm.PackageParser;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.DisplayMetrics;
+import android.util.Log;
 import android.util.Slog;
 import java.io.File;
 import java.io.IOException;
@@ -246,7 +247,8 @@ public final class ATLLoadedAppManager {
 			if (app != null) {
 				return app;
 			}
-			Slog.d(TAG, "Attempting to load " + packageName + " into " + ATLLoadedApp.getPrimaryApplication().pkg.packageName);
+			if (Log.isLoggable(TAG, Log.DEBUG))
+				Slog.d(TAG, "Attempting to load " + packageName + " into " + ATLLoadedApp.getPrimaryApplication().pkg.packageName);
 			File installed_apk_location = new File(ATLPaths.installed_apks_dir, packageName + ".apk");
 			File installed_lib_location = new File(getDataDir(packageName), "lib");
 			if (!installed_apk_location.isFile()) {
@@ -268,7 +270,8 @@ public final class ATLLoadedAppManager {
 				/* LoadedApk.makePaths(): and the libraries stored uncompressed in the APK */
 				if (app.pkg.applicationInfo.primaryCpuAbi != null)
 					native_addLibrarySearchPath(apk_path + "!/lib/" + app.pkg.applicationInfo.primaryCpuAbi);
-				Slog.d(TAG, "loadApplication(\"" + packageName + "\")");
+				if (Log.isLoggable(TAG, Log.DEBUG))
+					Slog.d(TAG, "loadApplication(\"" + packageName + "\")");
 				loaded_packages.put(packageName, app.pkg);
 				loaded_apps.put(packageName, app);
 			} catch (IOException e) {

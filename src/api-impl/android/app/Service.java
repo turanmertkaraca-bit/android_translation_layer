@@ -4,8 +4,11 @@ import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.Intent;
 import android.os.IBinder;
+import android.util.Log;
 
 public abstract class Service extends ContextWrapper implements android.content.ComponentCallbacks2 {
+
+	private static final String TAG = "Service";
 
 	private int notification_id;
 
@@ -14,11 +17,11 @@ public abstract class Service extends ContextWrapper implements android.content.
 	}
 
 	public void onCreate() {
-		System.out.println("Service.onCreate() called");
+		Log.d(TAG, "Service.onCreate() called");
 	}
 
 	public void onDestroy() {
-		System.out.println("Service.onDestroy() called");
+		Log.d(TAG, "Service.onDestroy() called");
 	}
 
 	public abstract IBinder onBind(Intent intent);
@@ -41,7 +44,8 @@ public abstract class Service extends ContextWrapper implements android.content.
 	/* AOSP Service.onStartCommand(): the old onStart() of apps that have not moved on gets the start; the service is
 	 * sticky, as a service of an app of the target SDK of today (START_STICKY_COMPATIBILITY is for apps before ECLAIR) */
 	public int onStartCommand(Intent intent, int flags, int startId) {
-		android.util.Log.d("Service", "Service.onStartCommand(" + intent + ", " + flags + ", " + startId + ") called");
+		if (Log.isLoggable(TAG, Log.DEBUG))
+			Log.d(TAG, "Service.onStartCommand(" + intent + ", " + flags + ", " + startId + ") called");
 		onStart(intent, startId);
 		return START_STICKY;
 	}
@@ -58,7 +62,8 @@ public abstract class Service extends ContextWrapper implements android.content.
 	/* AOSP Service.startForeground(): ActiveServices.setServiceForegroundInnerLocked() posts the notification
 	 * (ServiceRecord.postNotification()); a new id replaces the notification of the old one */
 	public final void startForeground(int id, Notification notification) {
-		android.util.Log.d("Service", "startForeground(" + id + ", " + notification + ") called");
+		if (Log.isLoggable(TAG, Log.DEBUG))
+			Log.d(TAG, "startForeground(" + id + ", " + notification + ") called");
 		if (notification == null)
 			throw new IllegalArgumentException("null notification");
 		NotificationManager notificationManager = new NotificationManager();
@@ -81,7 +86,8 @@ public abstract class Service extends ContextWrapper implements android.content.
 
 	/* AOSP Service.stopForeground(int): the notification stays unless STOP_FOREGROUND_REMOVE */
 	public final void stopForeground(int notificationBehavior) {
-		android.util.Log.d("Service", "stopForeground(" + notificationBehavior + ") called");
+		if (Log.isLoggable(TAG, Log.DEBUG))
+			Log.d(TAG, "stopForeground(" + notificationBehavior + ") called");
 		if ((notificationBehavior & STOP_FOREGROUND_REMOVE) != 0)
 			new NotificationManager().cancel(notification_id);
 		if ((notificationBehavior & (STOP_FOREGROUND_REMOVE | STOP_FOREGROUND_DETACH)) != 0)
@@ -143,7 +149,8 @@ public abstract class Service extends ContextWrapper implements android.content.
 
 	public void attachBaseContext(Context newBase) {
 		super.attachBaseContext(newBase);
-		System.out.println("Service.attachBaseContext(" + newBase + ") called");
+		if (Log.isLoggable(TAG, Log.DEBUG))
+			Log.d(TAG, "Service.attachBaseContext(" + newBase + ") called");
 	}
 
 	public void onTaskRemoved(Intent rootIntent) {

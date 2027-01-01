@@ -6,6 +6,7 @@ import android.content.Context;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.Log;
 import android.util.Slog;
 import java.util.*;
 
@@ -138,7 +139,8 @@ public class JobScheduler {
 					} else {
 						result = engine(cls.asSubclass(android.app.Service.class), job).onStartJob(params);
 					}
-					Slog.d(TAG, "onStartJob() returned " + result);
+					if (Log.isLoggable(TAG, Log.DEBUG))
+						Slog.d(TAG, "onStartJob() returned " + result);
 				} catch (ReflectiveOperationException e) {
 					e.printStackTrace();
 				}
@@ -211,7 +213,8 @@ public class JobScheduler {
 				job.running = true;
 				started(job, params);
 				boolean result = jobService(cls).onStartJob(params);
-				Slog.d(TAG, "onStartJob() returned " + result);
+				if (Log.isLoggable(TAG, Log.DEBUG))
+					Slog.d(TAG, "onStartJob() returned " + result);
 			} catch (ReflectiveOperationException e) {
 				e.printStackTrace();
 			}
@@ -219,7 +222,8 @@ public class JobScheduler {
 	}
 
 	public int schedule(JobInfo job) {
-		Slog.d(TAG, "JobScheduler.schedule() called with job: " + job);
+		if (Log.isLoggable(TAG, Log.DEBUG))
+			Slog.d(TAG, "JobScheduler.schedule() called with job: " + job);
 		synchronized (JobScheduler.class) {
 			if (pendingJobs.containsKey(job.getId()))
 				return 1; //RESULT_SUCCESS

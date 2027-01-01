@@ -159,7 +159,8 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
 				if (!activity.info.enabled)
 					continue;
 				for (PackageParser.IntentInfo filter : activity.intents) {
-					Slog.d(TAG, filter.toString());
+					if (Log.isLoggable(TAG, Log.DEBUG))
+						Slog.d(TAG, filter.toString());
 					int score;
 					if (uri == null)
 						score = filter.hasCategory("android.intent.category.LAUNCHER") && filter.hasAction("android.intent.action.MAIN") ? 1 : 0;
@@ -458,7 +459,8 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
 	}
 
 	public void onWindowFocusChanged(boolean hasFocus) {
-		Slog.d(TAG, "- onWindowFocusChanged - yay! (hasFocus: " + hasFocus + ")");
+		if (Log.isLoggable(TAG, Log.DEBUG))
+			Slog.d(TAG, "- onWindowFocusChanged - yay! (hasFocus: " + hasFocus + ")");
 
 		return;
 	}
@@ -649,7 +651,8 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
 	}
 
 	public void startActivityForResult(Intent intent, int requestCode, Bundle options) {
-		Slog.d(TAG, "startActivityForResult(" + intent + ", " + requestCode + "," + options + ") called");
+		if (Log.isLoggable(TAG, Log.DEBUG))
+			Slog.d(TAG, "startActivityForResult(" + intent + ", " + requestCode + "," + options + ") called");
 		/* AOSP: ACTION_CHOOSER starts the ChooserActivity, which starts the chosen target with
 		 * FLAG_ACTIVITY_FORWARD_RESULT, so its result reaches this activity. ATL has no chooser list: the target is
 		 * the wrapped EXTRA_INTENT (EXTRA_INITIAL_INTENTS, further targets such as a camera, are not offered) */
@@ -728,7 +731,8 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
 			} catch (IllegalArgumentException e) {
 				held = false;
 			}
-			Slog.d(TAG, "startActivityForResult: role " + role + (held ? " is held" : " is not available"));
+			if (Log.isLoggable(TAG, Log.DEBUG))
+				Slog.d(TAG, "startActivityForResult: role " + role + (held ? " is held" : " is not available"));
 			deliverActivityResult(requestCode, held ? -1 /*RESULT_OK*/ : 0 /*RESULT_CANCELED*/, new Intent());
 		} else if ("android.intent.action.INSTALL_PACKAGE".equals(intent.getAction())) {
 			try {
