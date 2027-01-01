@@ -649,6 +649,11 @@ public class ParcelFileDescriptor implements Parcelable, Closeable {
 			// Parcel.clearFileDescriptor(mFd);
 			mFd.setInt$(-1);
 			writeCommStatusAndClose(Status.DETACHED, null);
+			// The caller now owns the raw fd: mark this descriptor closed without closing it,
+			// and disarm CloseGuard so finalization does not warn or close it again.
+			mClosed = true;
+			mGuard.close();
+			releaseResources();
 			return fd;
 		}
 	}
