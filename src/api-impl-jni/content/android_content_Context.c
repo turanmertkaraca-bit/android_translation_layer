@@ -2,12 +2,8 @@
 
 #include <gio/gunixinputstream.h>
 #include <gtk/gtk.h>
-#include <libportal/portal.h>
 #include <math.h>
 #include <string.h>
-#ifdef XDP_TYPE_INPUT_CAPTURE_SESSION // libportal >= 0.8
-	#include <libportal/settings.h>
-#endif
 
 #include "portal-email.h"
 #include "portal-openuri.h"
@@ -73,6 +69,37 @@ static guint32 contrast = 0;     // 0: no preference, 1: high contrast
 static guint32 accent_color = 0; // ARGB, 0: none
 static gboolean appearance_from_portal = FALSE;
 
+/* incremented for each key a SettingChanged signal updated; the reply of the initial ReadAll is older than
+ * any signal received after it was sent, so it must not overwrite the keys that changed while it was in
+ * flight */
+enum {
+	APPEARANCE_COLOR_SCHEME,
+	APPEARANCE_CONTRAST,
+	APPEARANCE_ACCENT_COLOR,
+	APPEARANCE_KEY_COUNT,
+};
+static guint64 appearance_key_seq[APPEARANCE_KEY_COUNT];
+
+/* last successfully read appearance, in the user's cache (not per app): applied at start before the portal
+ * answers, so a warm start does not wait for it */
+#define APPEARANCE_CACHE_DIR  "atl"
+#define APPEARANCE_CACHE_FILE "appearance.ini"
+
+static gboolean appearance_cache_loaded = FALSE;
+static gboolean appearance_portal_started = FALSE;
+static GDBusConnection *appearance_bus = NULL;
+
+static int appearance_key_index(const char *key)
+{
+	if (!strcmp(key, "color-scheme"))
+		return APPEARANCE_COLOR_SCHEME;
+	if (!strcmp(key, "contrast"))
+		return APPEARANCE_CONTRAST;
+	if (!strcmp(key, "accent-color"))
+		return APPEARANCE_ACCENT_COLOR;
+	return -1;
+}
+
 static jint appearance_ui_mode_night(void)
 {
 	gboolean dark = color_scheme == 1;
@@ -94,20 +121,24 @@ static jfloat appearance_contrast(void)
 	return contrast == 1 ? 1.0f : 0.0f;
 }
 
-#ifdef XDP_TYPE_INPUT_CAPTURE_SESSION // libportal >= 0.8
+static void appearance_apply_gtk_color_scheme(void)
+{
+#if GTK_CHECK_VERSION(4, 20, 0)
+	/* 0 UNSUPPORTED, 1 DEFAULT, 2 DARK, 3 LIGHT (GtkInterfaceColorScheme) */
+	g_object_set(gtk_settings_get_default(), "gtk-interface-color-scheme",
+	             color_scheme == 1 ? 2 : color_scheme == 2 ? 3 : 1, NULL);
+#else
+	g_object_set(gtk_settings_get_default(), "gtk-application-prefer-dark-theme", color_scheme == 1, NULL);
+#endif
+}
+
 static gboolean appearance_setting(const char *namespace, const char *key, GVariant *value)
 {
 	if (strcmp(namespace, "org.freedesktop.appearance"))
 		return FALSE;
 	if (!strcmp(key, "color-scheme") && g_variant_is_of_type(value, G_VARIANT_TYPE_UINT32)) {
 		color_scheme = g_variant_get_uint32(value);
-#if GTK_CHECK_VERSION(4, 20, 0)
-		/* 0 UNSUPPORTED, 1 DEFAULT, 2 DARK, 3 LIGHT (GtkInterfaceColorScheme) */
-		g_object_set(gtk_settings_get_default(), "gtk-interface-color-scheme",
-		             color_scheme == 1 ? 2 : color_scheme == 2 ? 3 : 1, NULL);
-#else
-		g_object_set(gtk_settings_get_default(), "gtk-application-prefer-dark-theme", color_scheme == 1, NULL);
-#endif
+		appearance_apply_gtk_color_scheme();
 	} else if (!strcmp(key, "contrast") && g_variant_is_of_type(value, G_VARIANT_TYPE_UINT32)) {
 		contrast = g_variant_get_uint32(value);
 	} else if (!strcmp(key, "accent-color") && g_variant_is_of_type(value, G_VARIANT_TYPE("(ddd)"))) {
@@ -122,6 +153,68 @@ static gboolean appearance_setting(const char *namespace, const char *key, GVari
 	}
 	appearance_from_portal = TRUE;
 	return TRUE;
+}
+
+static char *appearance_cache_dir(void)
+{
+	return g_build_filename(g_get_user_cache_dir(), APPEARANCE_CACHE_DIR, NULL);
+}
+
+static char *appearance_cache_path(void)
+{
+	return g_build_filename(g_get_user_cache_dir(), APPEARANCE_CACHE_DIR, APPEARANCE_CACHE_FILE, NULL);
+}
+
+/* a corrupt or missing cache is no appearance from the portal: GTK's fallback stays until the portal answers */
+static gboolean appearance_load_cache(void)
+{
+	char *path = appearance_cache_path();
+	GKeyFile *key_file = g_key_file_new();
+	gboolean loaded = g_key_file_load_from_file(key_file, path, G_KEY_FILE_NONE, NULL);
+	g_free(path);
+	if (loaded) {
+		GError *error = NULL;
+		guint64 cache_scheme = g_key_file_get_uint64(key_file, "appearance", "color-scheme", &error);
+		gboolean have_scheme = !error && cache_scheme <= 2;
+		g_clear_error(&error);
+		guint64 cache_contrast = g_key_file_get_uint64(key_file, "appearance", "contrast", &error);
+		gboolean have_contrast = !error && cache_contrast <= 1;
+		g_clear_error(&error);
+		guint64 cache_accent = g_key_file_get_uint64(key_file, "appearance", "accent-color", &error);
+		gboolean have_accent = !error && cache_accent <= G_MAXUINT32
+		                       && (cache_accent == 0 || (cache_accent & 0xff000000) == 0xff000000);
+		g_clear_error(&error);
+		loaded = have_scheme && have_contrast && have_accent;
+		if (loaded) {
+			color_scheme = (guint32)cache_scheme;
+			contrast = (guint32)cache_contrast;
+			accent_color = (guint32)cache_accent;
+			appearance_from_portal = TRUE;
+			appearance_apply_gtk_color_scheme();
+		}
+	}
+	g_key_file_free(key_file);
+	return loaded;
+}
+
+/* g_file_set_contents() writes a temporary file in the same directory and renames it, so a reader never
+ * sees a partial cache (and concurrent app processes leave a whole one) */
+static void appearance_save_cache(void)
+{
+	GKeyFile *key_file = g_key_file_new();
+	g_key_file_set_uint64(key_file, "appearance", "color-scheme", color_scheme);
+	g_key_file_set_uint64(key_file, "appearance", "contrast", contrast);
+	g_key_file_set_uint64(key_file, "appearance", "accent-color", accent_color);
+	gsize length = 0;
+	char *contents = g_key_file_to_data(key_file, &length, NULL);
+	g_key_file_free(key_file);
+	char *dir = appearance_cache_dir();
+	char *path = appearance_cache_path();
+	if (g_mkdir_with_parents(dir, 0700) == 0)
+		g_file_set_contents(path, contents, (gssize)length, NULL);
+	g_free(path);
+	g_free(dir);
+	g_free(contents);
 }
 
 /* the appearance changed while the app runs: a change of the global configuration, as on Android */
@@ -144,17 +237,44 @@ static void appearance_changed(gboolean colors)
 	activity_ensure_configuration();
 }
 
-static void settings_changed_cb(XdpSettings *xdp_settings, gchar *namespace, gchar *key, GVariant *value, gpointer user_data)
+/* the SettingChanged signal of org.freedesktop.portal.Settings: (ssv), on the main context */
+static void appearance_signal_cb(GDBusConnection *connection, const gchar *sender_name, const gchar *object_path,
+                                 const gchar *interface_name, const gchar *signal_name, GVariant *parameters,
+                                 gpointer user_data)
 {
-	if (appearance_setting(namespace, key, value))
-		appearance_changed(!strcmp(key, "accent-color") || !strcmp(key, "contrast"));
+	if (!g_variant_is_of_type(parameters, G_VARIANT_TYPE("(ssv)")))
+		return;
+	const char *namespace, *key;
+	GVariant *value = NULL;
+	g_variant_get(parameters, "(&s&sv)", &namespace, &key, &value);
+	if (!value)
+		return;
+	jint old_night = appearance_ui_mode_night();
+	jfloat old_contrast = appearance_contrast();
+	guint32 old_accent = accent_color;
+	if (appearance_setting(namespace, key, value)) {
+		int index = appearance_key_index(key);
+		if (index >= 0)
+			appearance_key_seq[index]++;
+		gboolean night_changed = appearance_ui_mode_night() != old_night;
+		gboolean colors_changed = appearance_contrast() != old_contrast || accent_color != old_accent;
+		appearance_save_cache();
+		if (night_changed || colors_changed)
+			appearance_changed(colors_changed);
+	}
+	g_variant_unref(value);
 }
 
-static XdpSettings *xdp_settings = NULL;
+struct appearance_read_request {
+	guint64 key_seq[APPEARANCE_KEY_COUNT];
+};
 
-/* the reply of ReadAll(["org.freedesktop.appearance"]), (a{sa{sv}}): TRUE if it had a setting of the appearance */
-static gboolean appearance_read_all(GVariant *reply)
+/* the reply of ReadAll(["org.freedesktop.appearance"]), (a{sa{sv}}): TRUE if it had a setting of the
+ * appearance. Keys that a SettingChanged signal updated since the request are skipped: its reply is older. */
+static gboolean appearance_read_all(GVariant *reply, const struct appearance_read_request *request)
 {
+	if (!g_variant_is_of_type(reply, G_VARIANT_TYPE("(a{sa{sv}})")) || g_variant_n_children(reply) < 1)
+		return FALSE;
 	GVariant *namespaces = g_variant_get_child_value(reply, 0);
 	GVariant *settings = g_variant_lookup_value(namespaces, "org.freedesktop.appearance", G_VARIANT_TYPE_VARDICT);
 	gboolean found = FALSE;
@@ -164,7 +284,10 @@ static gboolean appearance_read_all(GVariant *reply)
 		GVariant *value;
 		g_variant_iter_init(&iter, settings);
 		while (g_variant_iter_next(&iter, "{&sv}", &key, &value)) {
-			found |= appearance_setting("org.freedesktop.appearance", key, value);
+			int index = appearance_key_index(key);
+			gboolean stale = request && index >= 0 && request->key_seq[index] != appearance_key_seq[index];
+			if (!stale)
+				found |= appearance_setting("org.freedesktop.appearance", key, value);
 			g_variant_unref(value);
 		}
 		g_variant_unref(settings);
@@ -173,46 +296,68 @@ static gboolean appearance_read_all(GVariant *reply)
 	return found;
 }
 
-/* a portal that did not answer in time answered later: as if its settings changed */
-static void appearance_read_all_late_cb(GObject *bus, GAsyncResult *result, gpointer user_data)
+static void appearance_read_all_cb(GObject *bus, GAsyncResult *result, gpointer user_data)
 {
-	GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(bus), result, NULL);
-	if (reply) {
-		if (appearance_read_all(reply))
-			appearance_changed(TRUE);
-		g_variant_unref(reply);
-	}
-}
-
-/* The appearance is read with one call that waits at most this long: an app (each of its processes) must not
- * hang at its start on a portal that does not answer (it waited 3 x 5 s on one), and a portal that answers late
- * still sets it, as a change. */
-#define APPEARANCE_READ_TIMEOUT_MS 1000
-
-static void appearance_read(void)
-{
-	GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
-	if (!bus)
-		return;
-	GVariant *args = g_variant_new("(^as)", (const char *const[]){"org.freedesktop.appearance", NULL});
-	g_variant_ref_sink(args);
+	struct appearance_read_request *request = user_data;
 	GError *error = NULL;
-	GVariant *reply = g_dbus_connection_call_sync(bus, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
-	                                              "org.freedesktop.portal.Settings", "ReadAll", args, G_VARIANT_TYPE("(a{sa{sv}})"),
-	                                              G_DBUS_CALL_FLAGS_NONE, APPEARANCE_READ_TIMEOUT_MS, NULL, &error);
+	GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(bus), result, &error);
 	if (reply) {
-		appearance_read_all(reply);
+		jint old_night = appearance_ui_mode_night();
+		jfloat old_contrast = appearance_contrast();
+		guint32 old_accent = accent_color;
+		if (appearance_read_all(reply, request)) {
+			gboolean night_changed = appearance_ui_mode_night() != old_night;
+			gboolean colors_changed = appearance_contrast() != old_contrast || accent_color != old_accent;
+			appearance_save_cache();
+			if (night_changed || colors_changed)
+				appearance_changed(colors_changed);
+		}
 		g_variant_unref(reply);
-	} else {
-		if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT))
-			g_dbus_connection_call(bus, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings",
-			                       "ReadAll", args, G_VARIANT_TYPE("(a{sa{sv}})"), G_DBUS_CALL_FLAGS_NONE, -1, NULL, appearance_read_all_late_cb, NULL);
-		g_error_free(error);
 	}
-	g_variant_unref(args);
-	g_object_unref(bus);
+	g_clear_error(&error);
+	g_free(request);
 }
-#endif
+
+static void appearance_bus_ready(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+	GError *error = NULL;
+	GDBusConnection *bus = g_bus_get_finish(result, &error);
+	if (!bus) {
+		g_clear_error(&error);
+		return;
+	}
+	if (appearance_bus) {
+		g_object_unref(bus);
+		return;
+	}
+	appearance_bus = bus;
+	g_dbus_connection_signal_subscribe(bus, "org.freedesktop.portal.Desktop", "org.freedesktop.portal.Settings",
+	                                   "SettingChanged", "/org/freedesktop/portal/desktop", "org.freedesktop.appearance",
+	                                   G_DBUS_SIGNAL_FLAGS_NONE, appearance_signal_cb, NULL, NULL);
+	struct appearance_read_request *request = g_new0(struct appearance_read_request, 1);
+	for (int i = 0; i < APPEARANCE_KEY_COUNT; i++)
+		request->key_seq[i] = appearance_key_seq[i];
+	GVariant *args = g_variant_ref_sink(g_variant_new("(^as)", (const char *const[]){"org.freedesktop.appearance", NULL}));
+	g_dbus_connection_call(bus, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+	                       "org.freedesktop.portal.Settings", "ReadAll", args, G_VARIANT_TYPE("(a{sa{sv}})"),
+	                       G_DBUS_CALL_FLAGS_NONE, -1, NULL, appearance_read_all_cb, request);
+	g_variant_unref(args);
+}
+
+/* Apply the cached appearance at once and ask the portal asynchronously: the startup (and a portal that
+ * does not answer) never waits for it, and the reply updates the app through the live-change path if the
+ * desktop changed while the app was not running. */
+static void appearance_init(void)
+{
+	if (!appearance_cache_loaded) {
+		appearance_cache_loaded = TRUE;
+		appearance_load_cache();
+	}
+	if (!appearance_portal_started) {
+		appearance_portal_started = TRUE;
+		g_bus_get(G_BUS_TYPE_SESSION, NULL, appearance_bus_ready, NULL);
+	}
+}
 
 /* the window was resized: take the screen size of the configuration (and the window size that
  * DisplayMetrics reports) from its new size, like at the start from the window size option */
@@ -299,22 +444,7 @@ JNIEXPORT void JNICALL Java_android_content_Context_native_1updateConfig(JNIEnv 
 	_SET_INT_FIELD(config, "navigation", /*NAVIGATION_NONAV*/ 1);
 	_SET_INT_FIELD(config, "navigationHidden", /*NAVIGATIONHIDDEN_YES*/ 2);
 
-#ifdef XDP_TYPE_INPUT_CAPTURE_SESSION // libportal >= 0.8
-	if (!xdp_settings) {
-		GError *error = NULL;
-		XdpPortal *portal = xdp_portal_initable_new(&error);
-		if (portal) {
-			xdp_settings = xdp_portal_get_settings(portal);
-			g_object_unref(portal);
-			g_signal_connect(xdp_settings, "changed", G_CALLBACK(settings_changed_cb), NULL);
-		} else {
-			printf("xdp_portal_initable_new failed: %s\n", error->message);
-			g_error_free(error);
-		}
-	}
-	if (xdp_settings)
-		appearance_read();
-#endif
+	appearance_init();
 	_SET_INT_FIELD(config, "uiMode", (_GET_INT_FIELD(config, "uiMode") & ~/*UI_MODE_NIGHT_MASK*/ 0x30) | appearance_ui_mode_night());
 	jclass ui_mode_manager = (*env)->FindClass(env, "android/app/UiModeManager");
 	(*env)->SetStaticFloatField(env, ui_mode_manager, _STATIC_FIELD_ID(ui_mode_manager, "sContrast", "F"), appearance_contrast());

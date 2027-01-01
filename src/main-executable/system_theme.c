@@ -172,6 +172,22 @@ static char *kconfig_value(const char *file, const char *group, const char *key)
 	return value;
 }
 
+/* KDE writes its button pictures into gtk-3.0/assets; load_window_buttons() uses them, and only then is
+ * KWin's title bar height used. Without them (other desktops) skip the font map and «M» measurement below. */
+static gboolean kwin_button_assets_present(void)
+{
+#ifdef HAVE_LIBRSVG
+	char *assets = g_build_filename(config_dir, "gtk-3.0", "assets", NULL);
+	char *first = g_build_filename(assets, "close-normal.svg", NULL);
+	gboolean present = g_file_test(first, G_FILE_TEST_EXISTS);
+	g_free(first);
+	g_free(assets);
+	return present;
+#else
+	return FALSE;
+#endif
+}
+
 /* The size of KWin's title bar and buttons with the Breeze decoration, in logical pixels (KWin's fonts have
  * 96 dpi on Wayland, the output scale comes on top for both). As in Breeze's Decoration::bordersFor() and
  * KDecoration's DecorationSettings: the grid unit is the height of «M» in the title font (made even), the small
@@ -182,6 +198,8 @@ static char *kconfig_value(const char *file, const char *group, const char *key)
  * theme's height stays. */
 static gboolean kwin_title_bar(int *height, int *button, int *spacing)
 {
+	if (!kwin_button_assets_present())
+		return FALSE;
 	char *library = kconfig_value("kwinrc", "org.kde.kdecoration2", "library");
 	gboolean breeze = !library || !strcmp(library, "org.kde.breeze");
 	g_free(library);

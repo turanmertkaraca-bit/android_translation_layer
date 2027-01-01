@@ -3,6 +3,7 @@
 
 #include <cairo-svg.h>
 #include <fontconfig/fontconfig.h>
+#include <glib/gstdio.h>
 #include <pango/pangofc-fontmap.h>
 #include <gdk/wayland/gdkwayland.h>
 #include <gtk/gtk.h>
@@ -427,14 +428,40 @@ static enum titlebar_kind titlebar_kind(void)
 	return TITLEBAR_ATL;
 }
 
+/* the cached PNG is current when the source icon has not changed since it was written */
+static gboolean icon_cache_current(const char *path, const char *source_path)
+{
+	if (!source_path)
+		return FALSE;
+	GStatBuf source_stat, cache_stat;
+	if (g_stat(source_path, &source_stat) != 0 || g_stat(path, &cache_stat) != 0 || !S_ISREG(cache_stat.st_mode))
+		return FALSE;
+	if (cache_stat.st_mtim.tv_sec != source_stat.st_mtim.tv_sec)
+		return cache_stat.st_mtim.tv_sec > source_stat.st_mtim.tv_sec;
+	return cache_stat.st_mtim.tv_nsec >= source_stat.st_mtim.tv_nsec;
+}
+
+static gboolean save_window_icon(GdkTexture *texture, const char *path)
+{
+	char *tmp = g_strdup_printf("%s.%d.tmp", path, (int)getpid());
+	gboolean saved = gdk_texture_save_to_png(texture, tmp) && rename(tmp, path) == 0;
+	if (!saved)
+		unlink(tmp);
+	g_free(tmp);
+	return saved;
+}
+
 /* the app's icon also by name, for the icon of ATL's title bar ("icon" in the desktop's button layout, e.g.
  * KDE's, as KWin shows it): GTK finds window icons by name only */
-static void set_window_icon_name(GtkWindow *window, GdkTexture *texture, const char *name)
+static void set_window_icon_name(GtkWindow *window, GdkTexture *texture, const char *name, const char *source_path)
 {
 	char *dir = g_build_filename(g_get_user_cache_dir(), "atl", "window-icons", NULL);
 	char *file_name = g_strconcat(name, ".png", NULL);
 	char *path = g_build_filename(dir, file_name, NULL);
-	if (g_mkdir_with_parents(dir, 0700) == 0 && gdk_texture_save_to_png(texture, path)) {
+	gboolean have_icon = icon_cache_current(path, source_path);
+	if (!have_icon && g_mkdir_with_parents(dir, 0700) == 0)
+		have_icon = save_window_icon(texture, path);
+	if (have_icon) {
 		gtk_icon_theme_add_search_path(gtk_icon_theme_get_for_display(gtk_widget_get_display(GTK_WIDGET(window))), dir);
 		gtk_window_set_icon_name(window, name);
 	}
@@ -1343,7 +1370,7 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
 			GList *icon_list = g_list_append(NULL, icon_texture);
 			icon_override(window, icon_list);
 			if (atl_titlebar && !getenv("ATL_APP_ICON"))
-				set_window_icon_name(GTK_WINDOW(window), icon_texture, package_name);
+				set_window_icon_name(GTK_WINDOW(window), icon_texture, package_name, app_icon_path_full);
 		}
 	}
 	/* ATL_APP_ICON: a picture of the app's icon from the launcher, for an APK whose icon ATL cannot load itself
@@ -1352,7 +1379,7 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
 	if (atl_titlebar && !atl_process_name && !d->apk_instrumentation_class && app_icon_file && *app_icon_file) {
 		GdkTexture *texture = gdk_texture_new_from_filename(app_icon_file, NULL);
 		if (texture) {
-			set_window_icon_name(GTK_WINDOW(window), texture, package_name);
+			set_window_icon_name(GTK_WINDOW(window), texture, package_name, app_icon_file);
 			g_object_unref(texture);
 		}
 	}
