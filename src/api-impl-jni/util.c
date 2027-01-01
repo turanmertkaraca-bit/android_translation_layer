@@ -530,17 +530,75 @@ void atl_safe_gtk_widget_queue_resize(GtkWidget *widget)
 	defer_layout(widget, 2);
 }
 
-static gboolean unref_idle(gpointer object)
+/* Work queued from finalizer/worker threads for the main thread. All callers share one idle source and
+ * the queue is drained in FIFO order; the callbacks run without the lock held, so they may queue more
+ * work (which the same drain loop picks up). */
+struct main_thread_op {
+	AtlMainThreadFunc func;
+	gpointer data;
+};
+
+static GMutex main_thread_ops_lock;
+static GQueue main_thread_ops = G_QUEUE_INIT;
+static gboolean main_thread_ops_scheduled;
+
+static gboolean drain_main_thread_ops(gpointer data)
+{
+	(void)data;
+	for (;;) {
+		struct main_thread_op *op;
+		g_mutex_lock(&main_thread_ops_lock);
+		op = g_queue_pop_head(&main_thread_ops);
+		if (!op) {
+			main_thread_ops_scheduled = FALSE;
+			g_mutex_unlock(&main_thread_ops_lock);
+			return G_SOURCE_REMOVE;
+		}
+		g_mutex_unlock(&main_thread_ops_lock);
+		op->func(op->data);
+		g_free(op);
+	}
+}
+
+void atl_call_on_main_thread(AtlMainThreadFunc func, gpointer data)
+{
+	struct main_thread_op *op = g_new(struct main_thread_op, 1);
+	op->func = func;
+	op->data = data;
+	g_mutex_lock(&main_thread_ops_lock);
+	g_queue_push_tail(&main_thread_ops, op);
+	gboolean schedule = !main_thread_ops_scheduled;
+	if (schedule)
+		main_thread_ops_scheduled = TRUE;
+	g_mutex_unlock(&main_thread_ops_lock);
+	/* g_idle_add_full() is thread-safe; call it outside the lock so a thread scheduling work cannot
+	 * deadlock with the main thread draining the queue */
+	if (schedule)
+		g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, drain_main_thread_ops, NULL, NULL);
+}
+
+static void unref_on_main_thread(gpointer object)
 {
 	g_object_unref(object);
-	return G_SOURCE_REMOVE;
 }
 
 /* For finalizers, which run on the FinalizerDaemon thread: GTK objects may only be disposed of on the
  * main thread, so the last reference is dropped from the main loop. */
 void atl_unref_on_main_thread(gpointer object)
 {
-	g_idle_add(unref_idle, object);
+	atl_call_on_main_thread(unref_on_main_thread, object);
+}
+
+/* Updating the snapshot of a cached GskCanvas is called from snapshot callbacks on the main thread only. */
+void atl_gsk_canvas_set_snapshot(JNIEnv *env, jobject canvas, GdkSnapshot *snapshot)
+{
+	static jfieldID snapshot_field;
+	if (!snapshot_field) {
+		jclass cls = (*env)->GetObjectClass(env, canvas);
+		snapshot_field = (*env)->GetFieldID(env, cls, "snapshot", "J");
+		(*env)->DeleteLocalRef(env, cls);
+	}
+	(*env)->SetLongField(env, canvas, snapshot_field, _INTPTR(snapshot));
 }
 
 extern GtkWidget *window;
@@ -575,12 +633,69 @@ void atl_display_info_init(GtkWidget *window)
 #endif
 }
 
-static gboolean invalidate_idle(gpointer paintable)
+struct pending_invalidation {
+	GdkPaintable *paintable; /* owns a reference while queued */
+	gboolean contents;
+	gboolean size;
+};
+
+static GMutex pending_invalidations_lock;
+static GHashTable *pending_invalidations; /* GdkPaintable* -> struct pending_invalidation* */
+static GQueue pending_invalidations_queue = G_QUEUE_INIT;
+static gboolean pending_invalidations_scheduled;
+
+static gboolean drain_pending_invalidations(gpointer data)
 {
-	gdk_paintable_invalidate_contents(paintable);
-	gdk_paintable_invalidate_size(paintable);
-	g_object_unref(paintable);
-	return G_SOURCE_REMOVE;
+	(void)data;
+	for (;;) {
+		struct pending_invalidation *entry;
+		g_mutex_lock(&pending_invalidations_lock);
+		entry = g_queue_pop_head(&pending_invalidations_queue);
+		if (!entry) {
+			pending_invalidations_scheduled = FALSE;
+			g_mutex_unlock(&pending_invalidations_lock);
+			return G_SOURCE_REMOVE;
+		}
+		/* remove before signalling, so a re-entrant invalidation during the signal queues a new pass */
+		g_hash_table_remove(pending_invalidations, entry->paintable);
+		g_mutex_unlock(&pending_invalidations_lock);
+		if (entry->contents)
+			gdk_paintable_invalidate_contents(entry->paintable);
+		if (entry->size)
+			gdk_paintable_invalidate_size(entry->paintable);
+		g_object_unref(entry->paintable);
+		g_free(entry);
+	}
+}
+
+/* Coalesce invalidations of a paintable into one idle source; while an invalidation is pending only its
+ * flags are merged, and the entry keeps the paintable alive until the main loop runs it. */
+void atl_paintable_invalidate_deferred(GdkPaintable *paintable, gboolean contents, gboolean size)
+{
+	if (!paintable || (!contents && !size))
+		return;
+	gboolean schedule = FALSE;
+	g_mutex_lock(&pending_invalidations_lock);
+	if (!pending_invalidations)
+		pending_invalidations = g_hash_table_new(g_direct_hash, g_direct_equal);
+	struct pending_invalidation *entry = g_hash_table_lookup(pending_invalidations, paintable);
+	if (entry) {
+		entry->contents |= contents;
+		entry->size |= size;
+	} else {
+		entry = g_new(struct pending_invalidation, 1);
+		entry->paintable = g_object_ref(paintable);
+		entry->contents = contents;
+		entry->size = size;
+		g_hash_table_insert(pending_invalidations, paintable, entry);
+		g_queue_push_tail(&pending_invalidations_queue, entry);
+		schedule = !pending_invalidations_scheduled;
+		if (schedule)
+			pending_invalidations_scheduled = TRUE;
+	}
+	g_mutex_unlock(&pending_invalidations_lock);
+	if (schedule)
+		g_idle_add_full(G_PRIORITY_HIGH_IDLE + 20, drain_pending_invalidations, NULL, NULL);
 }
 
 /* gdk_paintable_invalidate_contents()/_size(): the widgets showing the paintable handle the signals, so a drawable
@@ -592,7 +707,7 @@ void atl_paintable_invalidate(GdkPaintable *paintable, gboolean size)
 		if (size)
 			gdk_paintable_invalidate_size(paintable);
 	} else {
-		g_idle_add(invalidate_idle, g_object_ref(paintable));
+		atl_paintable_invalidate_deferred(paintable, TRUE, TRUE);
 	}
 }
 

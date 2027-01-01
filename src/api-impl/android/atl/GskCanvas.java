@@ -92,19 +92,22 @@ public class GskCanvas extends DisplayListCanvas {
 	public void finishRecording(Object owner) {
 		int saves = getSaveCount() - 1;
 		int clips = (push_history != null && push_history.length > 1) ? push_history[1] : 0;
-		if (saves == 0 && clips == 0)
-			return;
-		if (check_balance) {
-			String name = owner != null ? owner.getClass().getName() : "?";
-			if (check_reported.add(name))
-				android.util.Log.w("GskCanvas", "ATL_SNAPSHOT_CHECK: " + name + " left " + saves + " saves and " + clips + " clips of the base level open (reported once per class)");
+		if (saves != 0 || clips != 0) {
+			if (check_balance) {
+				String name = owner != null ? owner.getClass().getName() : "?";
+				if (check_reported.add(name))
+					android.util.Log.w("GskCanvas", "ATL_SNAPSHOT_CHECK: " + name + " left " + saves + " saves and " + clips + " clips of the base level open (reported once per class)");
+			}
+			while (getSaveCount() > 1)
+				restore();
+			if (clips > 0) {
+				native_pop(snapshot, clips);
+				push_history[1] = 0;
+			}
 		}
-		while (getSaveCount() > 1)
-			restore();
-		if (clips > 0) {
-			native_pop(snapshot, clips);
-			push_history[1] = 0;
-		}
+		/* A cached canvas is reused for the next draw: start it with the identity matrix even if the draw
+		 * changed the base-level transform without saving/restoring it. */
+		state_matrix_set[0] = false;
 	}
 
 	@Override

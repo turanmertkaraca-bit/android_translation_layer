@@ -15,6 +15,9 @@ JNIEXPORT jlong JNICALL Java_android_graphics_drawable_Drawable_native_1paintabl
 struct _JavaPaintable {
 	GObject parent_instance;
 	jobject drawable;
+	/* cached GskCanvas wrapper of this paintable; its snapshot pointer is updated for each draw */
+	jobject canvas;
+	gboolean canvas_in_use;
 };
 G_DECLARE_FINAL_TYPE(JavaPaintable, java_paintable, JAVA, PAINTABLE, GObject)
 static void java_paintable_paintable_init(GdkPaintableInterface *iface);
@@ -29,7 +32,27 @@ static void java_paintable_snapshot(GdkPaintable *gdk_paintable, GdkSnapshot *sn
 	jobject drawable = (*env)->NewLocalRef(env, paintable->drawable);
 	if (!drawable)
 		return;
-	jobject canvas = J_new__GskCanvas(env, _INTPTR(snapshot));
+	if (!paintable->canvas) {
+		jobject created = J_new__GskCanvas(env, 0);
+		if (created) {
+			paintable->canvas = _REF(created);
+			(*env)->DeleteLocalRef(env, created);
+		}
+	}
+	gboolean cached = paintable->canvas && !paintable->canvas_in_use;
+	jobject canvas;
+	if (cached) {
+		canvas = paintable->canvas;
+		paintable->canvas_in_use = TRUE;
+	} else {
+		/* a nested snapshot of the same paintable gets a canvas of its own */
+		canvas = J_new__GskCanvas(env, 0);
+	}
+	if (!canvas) {
+		(*env)->DeleteLocalRef(env, drawable);
+		return;
+	}
+	atl_gsk_canvas_set_snapshot(env, canvas, snapshot);
 	J__Drawable__setBounds(env, drawable, 0, 0, (int)width, (int)height);
 	J__Drawable__draw(env, drawable, canvas);
 	if ((*env)->ExceptionCheck(env)) {
@@ -41,7 +64,10 @@ static void java_paintable_snapshot(GdkPaintable *gdk_paintable, GdkSnapshot *sn
 		(*env)->ExceptionDescribe(env);
 		(*env)->ExceptionClear(env);
 	}
-	(*env)->DeleteLocalRef(env, canvas);
+	if (cached)
+		paintable->canvas_in_use = FALSE;
+	else
+		(*env)->DeleteLocalRef(env, canvas);
 	(*env)->DeleteLocalRef(env, drawable);
 }
 
@@ -87,6 +113,9 @@ static void java_paintable_dispose(GObject *object)
 	if (java_paintable->drawable)
 		_WEAK_UNREF(java_paintable->drawable);
 	java_paintable->drawable = NULL;
+	if (java_paintable->canvas)
+		_UNREF(java_paintable->canvas);
+	java_paintable->canvas = NULL;
 	G_OBJECT_CLASS(java_paintable_parent_class)->dispose(object);
 }
 
@@ -105,17 +134,12 @@ JNIEXPORT jlong JNICALL Java_android_graphics_drawable_Drawable_native_1construc
 	return _INTPTR(paintable);
 }
 
-static guint queue_invalidate_contents(GdkPaintable *paintable)
-{
-	gdk_paintable_invalidate_contents(paintable);
-	g_object_unref(paintable);
-	return G_SOURCE_REMOVE;
-}
-
 JNIEXPORT void JNICALL Java_android_graphics_drawable_Drawable_native_1invalidate(JNIEnv *env, jobject this, jlong paintable_ptr)
 {
-	// GTK doesn't allow invalidating a paintable while it's being drawn, so we need to queue it up
-	g_idle_add_full(G_PRIORITY_HIGH_IDLE + 20, G_SOURCE_FUNC(queue_invalidate_contents), g_object_ref(GDK_PAINTABLE(_PTR(paintable_ptr))), NULL);
+	// GTK doesn't allow invalidating a paintable while it's being drawn, so we need to queue it up;
+	// deferred invalidations are coalesced per paintable into a shared idle source
+	if (paintable_ptr)
+		atl_paintable_invalidate_deferred(GDK_PAINTABLE(_PTR(paintable_ptr)), TRUE, FALSE);
 }
 
 JNIEXPORT void JNICALL Java_android_graphics_drawable_Drawable_native_1draw(JNIEnv *env, jobject this, jlong paintable_ptr, jlong snapshot_ptr, jint width, jint height)
@@ -131,8 +155,8 @@ JNIEXPORT void JNICALL Java_android_graphics_drawable_Drawable_native_1ref(JNIEn
 	g_object_ref(G_OBJECT(_PTR(paintable_ptr)));
 }
 
-/* also called from Drawable.finalize(), on the FinalizerDaemon thread */
-static gboolean release_paintable(gpointer data)
+/* also called from Drawable.finalize(), on the FinalizerDaemon thread (through the main-thread queue) */
+static void release_paintable(gpointer data)
 {
 	JavaPaintable *paintable = data;
 	JNIEnv *env = get_jni_env();
@@ -140,16 +164,17 @@ static gboolean release_paintable(gpointer data)
 		_WEAK_UNREF(paintable->drawable);
 	paintable->drawable = NULL;
 	g_object_unref(paintable);
-	return G_SOURCE_REMOVE;
 }
 
 JNIEXPORT void JNICALL Java_android_graphics_drawable_Drawable_native_1unref(JNIEnv *env, jobject this, jlong paintable_ptr)
 {
 	GdkPaintable *paintable = _PTR(paintable_ptr);
+	if (!paintable)
+		return;
 	/* the drawable lets go of its own paintable (it is finalized or replaced it): drop the weak
 	 * reference to it as well, on the main thread like the unref, instead of only once GTK lets go */
 	if (JAVA_IS_PAINTABLE(paintable) && (*env)->IsSameObject(env, JAVA_PAINTABLE(paintable)->drawable, this))
-		g_idle_add(release_paintable, paintable);
+		atl_call_on_main_thread(release_paintable, paintable);
 	else
 		atl_unref_on_main_thread(paintable);
 }
