@@ -35,7 +35,7 @@ public final class ATLProvider {
 		}
 		this.triedLoading = true;
 		ContentProvider contentProvider = null;
-		Slog.i(TAG, "Loading content provider " + this.provider.info.authority + "(" + this.provider.className + ")");
+		Slog.d(TAG, "Loading content provider " + this.provider.info.authority + "(" + this.provider.className + ")");
 		try {
 			/* ActivityThread.installProvider(): the app's AppComponentFactory, with the class loader of the app's context
 			 * or of its split's context */

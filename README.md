@@ -106,3 +106,5 @@ If you want to contribute, and find the codebase overwhelming, don't hesitate to
 
 - the correct format for changing verbosity of messages going through android's logging library is `ANDROID_LOG_TAGS=*:v` (where `*` is "all tags" and `v` is "verbosity `verbose` or lesser"  
 (note that specifying anything other than `*` as the tag will not work with the host version of liblog)
+- `ATL_QUIET_LOG_TAGS=Billing,...` drops log lines whose tag exactly matches one of the comma-separated tags, e.g. microG's repeated disabled-billing warnings; unset by default
+- CloseGuard finalizer warnings (large Java stack traces, e.g. from ParcelFileDescriptor during WebP/media reads) are off by default; set `ATL_CLOSEGUARD=1` to re-enable them while debugging resource leaks

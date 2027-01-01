@@ -48,6 +48,11 @@ JNIEXPORT jint JNICALL Java_android_util_Log_println_1native(JNIEnv *env, jobjec
 
 	if (tagObj != NULL)
 		tag = (*env)->GetStringUTFChars(env, tagObj, NULL);
+	if (atl_log_tag_quiet(tag)) {
+		if (tag != NULL)
+			(*env)->ReleaseStringUTFChars(env, tagObj, tag);
+		return -EPERM;
+	}
 	msg = (*env)->GetStringUTFChars(env, msgObj, NULL);
 
 	int res = __android_log_buf_write(bufID, priority, tag, msg);

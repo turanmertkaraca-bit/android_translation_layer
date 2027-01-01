@@ -41,6 +41,11 @@ void _AssetManager_unlock(struct AssetManager **asset_manager)
 	AssetManager_lock(asset_manager); \
 	__attribute__((__cleanup__(_AssetManager_unlock))) struct AssetManager *_RESERVED_am = asset_manager;
 
+/* Resource ID 0 means "none" (aapt never assigns it). libandroidfw's AssetManager2::FindEntry logs
+ * "Invalid resource ID 0x00000000." at error level for it, which apps probing optional resources trigger many
+ * times. Treat ID 0 as not found before reaching libandroidfw, like an unknown resource; nonzero invalid IDs
+ * still go through and keep their diagnostic. */
+
 /* The colors of the system's theme overlay (android.atl.ATLThemeOverlay): on Android, SystemUI's
  * ThemeOverlayController makes fabricated overlays of the android package for them, and the
  * AssetManager of every app finds the overlay's value for these resources (ResTable with the idmap).
@@ -273,6 +278,8 @@ JNIEXPORT void JNICALL Java_android_content_res_AssetManager_native_1setApkAsset
 
 JNIEXPORT jint JNICALL Java_android_content_res_AssetManager_loadResourceValue(JNIEnv *env, jobject this, jint ident, jshort density, jobject outValue, jboolean resolve)
 {
+	if (ident == 0)
+		return -1;
 	struct AssetManager *asset_manager = _PTR(_GET_LONG_FIELD(this, "mObject"));
 	AM_SCOPEDLOCK(asset_manager)
 	uint32_t resId = ident;
@@ -306,6 +313,8 @@ JNIEXPORT jint JNICALL Java_android_content_res_AssetManager_loadResourceValue(J
  * found or an entry cannot be resolved */
 JNIEXPORT jobjectArray JNICALL Java_android_content_res_AssetManager_getArrayStringResource(JNIEnv *env, jobject this, jint ident)
 {
+	if (ident == 0)
+		return NULL;
 	struct AssetManager *asset_manager = _PTR(_GET_LONG_FIELD(this, "mObject"));
 	AM_SCOPEDLOCK(asset_manager)
 	const struct ResolvedBag *bag = AssetManager_getBag(asset_manager, ident);
@@ -398,6 +407,8 @@ JNIEXPORT void JNICALL Java_android_content_res_AssetManager_deleteTheme(JNIEnv 
 
 JNIEXPORT void JNICALL Java_android_content_res_AssetManager_applyThemeStyle(JNIEnv *env, jobject this, jlong theme_ptr, jint styleRes, jboolean force)
 {
+	if (styleRes == 0)
+		return;
 	struct AssetManager *asset_manager = _PTR(_GET_LONG_FIELD(this, "mObject"));
 	AM_SCOPEDLOCK(asset_manager)
 
@@ -406,6 +417,8 @@ JNIEXPORT void JNICALL Java_android_content_res_AssetManager_applyThemeStyle(JNI
 
 JNIEXPORT jint JNICALL Java_android_content_res_AssetManager_loadThemeAttributeValue(JNIEnv *env, jobject this, jlong theme_ptr, jint ident, jobject outValue, jboolean resolve)
 {
+	if (ident == 0)
+		return -1;
 	struct AssetManager *asset_manager = _PTR(_GET_LONG_FIELD(this, "mObject"));
 	AM_SCOPEDLOCK(asset_manager)
 	struct Theme *theme = _PTR(theme_ptr);
@@ -550,6 +563,8 @@ JNIEXPORT void JNICALL Java_android_content_res_AssetManager_applyStyle(JNIEnv *
 /* like AOSP's NativeGetResourceArraySize(): -1 if the bag cannot be found */
 JNIEXPORT jint JNICALL Java_android_content_res_AssetManager_getArraySize(JNIEnv *env, jobject this, jint ident)
 {
+	if (ident == 0)
+		return -1;
 	struct AssetManager *asset_manager = _PTR(_GET_LONG_FIELD(this, "mObject"));
 	AM_SCOPEDLOCK(asset_manager)
 	const struct ResolvedBag *bag = AssetManager_getBag(asset_manager, ident);
@@ -562,6 +577,8 @@ JNIEXPORT jint JNICALL Java_android_content_res_AssetManager_getArraySize(JNIEnv
  * IllegalArgumentException if the output array is too small */
 JNIEXPORT jint JNICALL Java_android_content_res_AssetManager_retrieveArray(JNIEnv *env, jobject this, jint ident, jintArray outArray)
 {
+	if (ident == 0)
+		return -1;
 	struct AssetManager *asset_manager = _PTR(_GET_LONG_FIELD(this, "mObject"));
 	AM_SCOPEDLOCK(asset_manager)
 
@@ -607,6 +624,8 @@ JNIEXPORT jint JNICALL Java_android_content_res_AssetManager_retrieveArray(JNIEn
 
 JNIEXPORT jstring JNICALL Java_android_content_res_AssetManager_getResourceName(JNIEnv *env, jobject this, jint ident)
 {
+	if (ident == 0)
+		return NULL;
 	struct AssetManager *asset_manager = _PTR(_GET_LONG_FIELD(this, "mObject"));
 	AM_SCOPEDLOCK(asset_manager)
 	struct resource_name res_name;
@@ -631,6 +650,8 @@ JNIEXPORT jstring JNICALL Java_android_content_res_AssetManager_getResourceName(
 
 JNIEXPORT jstring JNICALL Java_android_content_res_AssetManager_getResourcePackageName(JNIEnv *env, jobject this, jint ident)
 {
+	if (ident == 0)
+		return NULL;
 	struct AssetManager *asset_manager = _PTR(_GET_LONG_FIELD(this, "mObject"));
 	AM_SCOPEDLOCK(asset_manager)
 	struct resource_name res_name;
@@ -640,6 +661,8 @@ JNIEXPORT jstring JNICALL Java_android_content_res_AssetManager_getResourcePacka
 
 JNIEXPORT jstring JNICALL Java_android_content_res_AssetManager_getResourceTypeName(JNIEnv *env, jobject this, jint ident)
 {
+	if (ident == 0)
+		return NULL;
 	struct AssetManager *asset_manager = _PTR(_GET_LONG_FIELD(this, "mObject"));
 	AM_SCOPEDLOCK(asset_manager)
 	struct resource_name res_name;
@@ -657,6 +680,8 @@ JNIEXPORT jstring JNICALL Java_android_content_res_AssetManager_getResourceTypeN
 
 JNIEXPORT jstring JNICALL Java_android_content_res_AssetManager_getResourceEntryName(JNIEnv *env, jobject this, jint ident)
 {
+	if (ident == 0)
+		return NULL;
 	struct AssetManager *asset_manager = _PTR(_GET_LONG_FIELD(this, "mObject"));
 	AM_SCOPEDLOCK(asset_manager)
 	struct resource_name res_name;
@@ -674,6 +699,8 @@ JNIEXPORT jstring JNICALL Java_android_content_res_AssetManager_getResourceEntry
 
 JNIEXPORT jint JNICALL Java_android_content_res_AssetManager_loadResourceBagValue(JNIEnv *env, jobject this, jint ident, jint bagEntryId, jobject outValue, jboolean resolve)
 {
+	if (ident == 0)
+		return -1;
 	struct AssetManager *asset_manager = _PTR(_GET_LONG_FIELD(this, "mObject"));
 	AM_SCOPEDLOCK(asset_manager)
 	ApkAssetsCookie cookie = -1;

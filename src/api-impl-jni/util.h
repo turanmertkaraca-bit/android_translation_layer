@@ -47,6 +47,7 @@ int __android_log_buf_write(int bufID, int prio, const char *tag, const char *te
 /* defined in util.c */
 int android_log_printf(android_LogPriority prio, const char *tag, const char *fmt, ...);
 gboolean atl_log_below_info_wanted(void);
+gboolean atl_log_tag_quiet(const char *tag);
 
 void *get_nio_buffer(JNIEnv *env, jobject buffer, jarray *array_ref, jbyte **array);
 /* GLES1 GL_FIXED (16.16) array -> float array for the desktop GL compatibility context (Mesa dropped GLES1) */
