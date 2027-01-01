@@ -101,6 +101,7 @@ static gboolean clear_wrapper_draw_cache(WrapperWidget *wrapper)
 	return had_cache;
 }
 
+/* main thread only */
 static void invalidate_all_draw_caches_on_main(void)
 {
 	if (!wrapper_widgets)
@@ -118,6 +119,13 @@ static void invalidate_all_draw_caches_on_main(void)
 static gboolean invalidate_all_draw_caches_idle(gpointer user_data)
 {
 	(void)user_data;
+	if (main_thread_id && g_thread_self() != main_thread_id) {
+		/* a worker iterated the default context: leave the scheduled flag set and retry on an idle */
+		g_idle_add(invalidate_all_draw_caches_idle, NULL);
+		return G_SOURCE_REMOVE;
+	}
+	/* clear before invalidating, so an invalidation requested while the caches are cleared schedules
+	 * another idle instead of being coalesced into this one */
 	g_mutex_lock(&wrapper_invalidation_lock);
 	wrapper_invalidation_scheduled = FALSE;
 	g_mutex_unlock(&wrapper_invalidation_lock);
@@ -127,7 +135,7 @@ static gboolean invalidate_all_draw_caches_idle(gpointer user_data)
 
 /* the GTK style or settings changed (theme, fonts, light/dark, CSS providers, theme overlay): every cached draw
  * was recorded with the old style and must be recorded again, then redrawn. The widgets belong to the main
- * thread: a call from another thread coalesces into one main-context dispatch. */
+ * thread: a call from another thread coalesces into one main-context idle dispatch. */
 void wrapper_widget_invalidate_all_draw_caches(void)
 {
 	if (main_thread_id && g_thread_self() != main_thread_id) {
@@ -136,7 +144,7 @@ void wrapper_widget_invalidate_all_draw_caches(void)
 		wrapper_invalidation_scheduled = TRUE;
 		g_mutex_unlock(&wrapper_invalidation_lock);
 		if (schedule)
-			g_main_context_invoke(NULL, invalidate_all_draw_caches_idle, NULL);
+			g_idle_add(invalidate_all_draw_caches_idle, NULL);
 		return;
 	}
 	invalidate_all_draw_caches_on_main();
