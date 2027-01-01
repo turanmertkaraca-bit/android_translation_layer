@@ -771,23 +771,54 @@ static void appearance_read_all_cb(GObject *bus, GAsyncResult *result, gpointer 
 	g_free(request);
 }
 
-static void appearance_bus_ready(GObject *source, GAsyncResult *result, gpointer user_data)
+/* GDBus delivers a signal subscription and async call replies on the thread-default main context of the
+ * thread that starts them, so start them with the global default context (the one GTK's main loop runs) as
+ * thread-default. Pushing it when it already is the thread-default (or none is set) is unnecessary, and
+ * g_main_context_push_thread_default() fails with a GLib critical if the current thread cannot acquire the
+ * default context (another thread owns it while iterating it). Push only when needed and only after
+ * acquiring it; push_thread_default() then acquires it recursively, so release our probe reference right
+ * after the push and release the push's acquisition in the matching pop. */
+static gboolean appearance_push_default_context(gboolean *pushed)
 {
-	GError *error = NULL;
-	GDBusConnection *bus = g_bus_get_finish(result, &error);
-	if (!bus) {
-		g_clear_error(&error);
-		return;
+	*pushed = FALSE;
+	if (g_main_context_get_thread_default() == NULL)
+		return TRUE;
+	GMainContext *context = g_main_context_default();
+	if (!g_main_context_acquire(context))
+		return FALSE;
+	g_main_context_push_thread_default(context);
+	g_main_context_release(context);
+	*pushed = TRUE;
+	return TRUE;
+}
+
+static void appearance_pop_default_context(gboolean pushed)
+{
+	if (pushed)
+		g_main_context_pop_thread_default(g_main_context_default());
+}
+
+/* Main thread: subscribe to portal changes and read the appearance. The caller passes ownership of bus; it is
+ * either stored in appearance_bus, unreffed when a bus is already connected, or kept by the retried idle. */
+static gboolean appearance_connect_bus_on_main(gpointer user_data)
+{
+	GDBusConnection *bus = user_data;
+	if (!appearance_on_main_thread()) {
+		/* a worker iterated the default context: let the main loop dispatch it */
+		g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, appearance_connect_bus_on_main, bus, g_object_unref);
+		return G_SOURCE_REMOVE;
 	}
 	if (appearance_bus) {
 		g_object_unref(bus);
-		return;
+		return G_SOURCE_REMOVE;
+	}
+	gboolean pushed = FALSE;
+	if (!appearance_push_default_context(&pushed)) {
+		/* the default context is owned by another thread right now: retry on an idle */
+		g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, appearance_connect_bus_on_main, bus, g_object_unref);
+		return G_SOURCE_REMOVE;
 	}
 	appearance_bus = bus;
-	/* both the signal subscription and the async call deliver on the thread-default main context of the
-	 * thread that starts them: make it the global default context (the main loop's), not a worker's */
-	GMainContext *context = g_main_context_default();
-	g_main_context_push_thread_default(context);
 	g_dbus_connection_signal_subscribe(bus, "org.freedesktop.portal.Desktop", "org.freedesktop.portal.Settings",
 	                                   "SettingChanged", "/org/freedesktop/portal/desktop", "org.freedesktop.appearance",
 	                                   G_DBUS_SIGNAL_FLAGS_NONE, appearance_signal_cb, NULL, NULL);
@@ -799,7 +830,21 @@ static void appearance_bus_ready(GObject *source, GAsyncResult *result, gpointer
 	                       "org.freedesktop.portal.Settings", "ReadAll", args, G_VARIANT_TYPE("(a{sa{sv}})"),
 	                       G_DBUS_CALL_FLAGS_NONE, -1, NULL, appearance_read_all_cb, request);
 	g_variant_unref(args);
-	g_main_context_pop_thread_default(context);
+	appearance_pop_default_context(pushed);
+	return G_SOURCE_REMOVE;
+}
+
+static void appearance_bus_ready(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+	GError *error = NULL;
+	GDBusConnection *bus = g_bus_get_finish(result, &error);
+	if (!bus) {
+		g_clear_error(&error);
+		return;
+	}
+	/* a worker may have dispatched this on the default context; appearance_connect_bus_on_main() defers
+	 * to the main thread in that case and consumes the bus reference */
+	appearance_connect_bus_on_main(bus);
 }
 
 /* Start the portal connection on the global default main context (NULL means the global default, not the
@@ -813,10 +858,13 @@ static gboolean appearance_start_portal(gpointer user_data)
 		g_idle_add(appearance_start_portal, NULL);
 		return G_SOURCE_REMOVE;
 	}
-	GMainContext *context = g_main_context_default();
-	g_main_context_push_thread_default(context);
+	gboolean pushed = FALSE;
+	if (!appearance_push_default_context(&pushed)) {
+		g_idle_add(appearance_start_portal, NULL);
+		return G_SOURCE_REMOVE;
+	}
 	g_bus_get(G_BUS_TYPE_SESSION, NULL, appearance_bus_ready, NULL);
-	g_main_context_pop_thread_default(context);
+	appearance_pop_default_context(pushed);
 	return G_SOURCE_REMOVE;
 }
 

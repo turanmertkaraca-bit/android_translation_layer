@@ -25,6 +25,7 @@ enum {
 	JAVA_ENUM(STYLE_RESOURCE_ID),
 	JAVA_ENUM(STYLE_CHANGING_CONFIGURATIONS),
 	JAVA_ENUM(STYLE_DENSITY),
+	JAVA_ENUM(STYLE_SOURCE_RESOURCE_ID),
 	JAVA_ENUM(STYLE_NUM_ENTRIES),
 };
 #undef JAVA_ENUM_CLASS
@@ -44,7 +45,13 @@ void _AssetManager_unlock(struct AssetManager **asset_manager)
 /* Resource ID 0 means "none" (aapt never assigns it). libandroidfw's AssetManager2::FindEntry logs
  * "Invalid resource ID 0x00000000." at error level for it, which apps probing optional resources trigger many
  * times. Treat ID 0 as not found before reaching libandroidfw, like an unknown resource; nonzero invalid IDs
- * still go through and keep their diagnostic. */
+ * still go through and keep their diagnostic.
+ *
+ * The same lookup is also made inside libandroidfw's AttributeResolution (ApplyStyle/ResolveAttrs) when a
+ * default style theme attribute or a layout's style="?attr/..." resolves to @null, which aapt encodes as a
+ * TYPE_REFERENCE with data 0: GetStyleBag()/GetXmlStyleBag() pass it to ResolveBag()/GetBag() -> FindEntry(0).
+ * struct style_value below and the *_safe functions mirror libandroidfw's AttributeResolution.cpp but treat
+ * a null reference as "no bag" without the GetBag(0) call, preserving fallback, flags and nonzero diagnostics. */
 
 /* The colors of the system's theme overlay (android.atl.ATLThemeOverlay): on Android, SystemUI's
  * ThemeOverlayController makes fabricated overlays of the android package for them, and the
@@ -122,6 +129,334 @@ static void overlay_style_values(uint32_t *out_values, jsize count)
 		uint32_t *v = out_values + i * STYLE_NUM_ENTRIES;
 		overlay_value(v[STYLE_RESOURCE_ID], &v[STYLE_TYPE], &v[STYLE_DATA]);
 	}
+}
+
+/* libandroidfw's SelectedValue as used by AttributeResolution.cpp */
+struct style_value {
+	ApkAssetsCookie cookie;
+	uint8_t type;
+	uint32_t data;
+	uint32_t flags;
+	uint32_t resid;
+	struct ResTable_config config;
+};
+
+static const struct ResolvedBag_Entry *bag_find_entry(const struct ResolvedBag *bag, uint32_t key)
+{
+	if (!bag)
+		return NULL;
+	for (uint32_t i = 0; i < bag->entry_count; i++)
+		if (bag->entries[i].key == key)
+			return &bag->entries[i];
+	return NULL;
+}
+
+static void style_value_from_bag(struct style_value *out, const struct ResolvedBag *bag, const struct ResolvedBag_Entry *entry)
+{
+	memset(out, 0, sizeof(*out));
+	out->cookie = entry->cookie;
+	out->type = entry->value.dataType;
+	out->data = entry->value.data;
+	out->flags = bag->type_spec_flags;
+}
+
+/* AssetManager2::ResolveReference(): follow TYPE_REFERENCE entries, and treat ID 0 (which is not a
+ * reference) as a no-op without calling GetResource/FindEntry with it */
+static bool style_resolve_reference(struct AssetManager *am, struct style_value *v)
+{
+	if (v->type != TYPE_REFERENCE || v->data == 0)
+		return true;
+	const uint32_t original_flags = v->flags;
+	uint32_t resolve_resid = v->data;
+	uint32_t combined_flags = 0;
+	for (uint32_t i = 0;; i++) {
+		struct Res_value value;
+		struct ResTable_config config;
+		uint32_t flags = 0;
+		ApkAssetsCookie cookie = AssetManager_getResource(am, resolve_resid, true, 0, &value, &config, &flags);
+		if (cookie < 0) {
+			v->resid = resolve_resid;
+			return false;
+		}
+		v->cookie = cookie;
+		v->type = value.dataType;
+		v->data = value.data;
+		v->flags = flags | combined_flags;
+		v->resid = resolve_resid;
+		v->config = config;
+		if (v->type != TYPE_REFERENCE || v->data == DATA_NULL_UNDEFINED || v->data == resolve_resid || i == 20) {
+			v->flags |= original_flags;
+			return true;
+		}
+		combined_flags = flags;
+		resolve_resid = v->data;
+	}
+}
+
+/* Theme::GetAttribute(): does not call FindEntry, so ID 0 probes stay silent */
+static bool theme_get_attribute(struct Theme *theme, uint32_t ident, struct style_value *out)
+{
+	struct Res_value value;
+	uint32_t flags = 0;
+	ApkAssetsCookie cookie = Theme_getAttribute(theme, ident, &value, &flags);
+	if (cookie < 0)
+		return false;
+	memset(out, 0, sizeof(*out));
+	out->cookie = cookie;
+	out->type = value.dataType;
+	out->data = value.data;
+	out->flags = flags;
+	return true;
+}
+
+/* Theme::ResolveAttributeReference() */
+static bool theme_resolve_attribute_reference(struct AssetManager *am, struct Theme *theme, struct style_value *v)
+{
+	if (v->type != TYPE_ATTRIBUTE)
+		return style_resolve_reference(am, v);
+	struct style_value result;
+	if (!theme_get_attribute(theme, v->data, &result))
+		return false;
+	if (!style_resolve_reference(am, &result))
+		return false;
+	result.flags |= v->flags;
+	*v = result;
+	return true;
+}
+
+/* AttributeResolution.cpp GetStyleBag(): a style reference to @null (TYPE_REFERENCE with ID 0) is not a bag:
+ * skip the GetBag(0) lookup and continue with the fallback style resource, keeping the theme flags */
+static const struct ResolvedBag *get_style_bag(struct AssetManager *am, struct Theme *theme,
+                                               uint32_t theme_attribute_resid, uint32_t fallback_resid,
+                                               uint32_t *out_theme_flags)
+{
+	if (theme_attribute_resid != 0) {
+		struct style_value value;
+		if (theme_get_attribute(theme, theme_attribute_resid, &value)) {
+			*out_theme_flags |= value.flags;
+			if (value.type == TYPE_REFERENCE && value.data != 0) {
+				const struct ResolvedBag *bag = AssetManager_getBag(am, value.data);
+				if (bag)
+					return bag;
+			}
+		}
+	}
+	if (fallback_resid != 0)
+		return AssetManager_getBag(am, fallback_resid);
+	return NULL;
+}
+
+/* AttributeResolution.cpp GetXmlStyleBag(): the layout's style attribute can be @null or resolve to it; skip
+ * that zero-ID GetBag() lookup and leave the XML attributes themselves handled by the caller */
+static const struct ResolvedBag *get_xml_style_bag(struct AssetManager *am, struct Theme *theme,
+                                                   struct ResXMLParser *parser, uint32_t *out_theme_flags)
+{
+	if (!parser)
+		return NULL;
+	ssize_t idx = ResXMLParser_indexOfStyle(parser);
+	if (idx < 0)
+		return NULL;
+	struct Res_value value = {0};
+	ResXMLParser_getAttributeValue(parser, (size_t)idx, &value);
+	if (value.dataType == TYPE_ATTRIBUTE) {
+		struct style_value result;
+		if (theme_get_attribute(theme, value.data, &result)) {
+			*out_theme_flags |= result.flags;
+			if (result.type == TYPE_REFERENCE && result.data != 0)
+				return AssetManager_getBag(am, result.data);
+		}
+		return NULL;
+	}
+	if (value.dataType == TYPE_REFERENCE) {
+		if (value.data == 0)
+			return NULL;
+		return AssetManager_getBag(am, value.data);
+	}
+	return NULL;
+}
+
+static ssize_t xml_find_attribute(struct ResXMLParser *parser, uint32_t ident)
+{
+	if (!parser)
+		return -1;
+	size_t count = ResXMLParser_getAttributeCount(parser);
+	for (size_t i = 0; i < count; i++)
+		if (ResXMLParser_getAttributeNameResID(parser, i) == ident)
+			return (ssize_t)i;
+	return -1;
+}
+
+static bool theme_attribute_is_null_reference(struct Theme *theme, uint32_t ident)
+{
+	struct style_value value;
+	return theme_get_attribute(theme, ident, &value) && value.type == TYPE_REFERENCE && value.data == 0;
+}
+
+/* Does libandroidfw's ApplyStyle() call GetBag(0) for these inputs? Only the default style theme attribute and
+ * the layout's style attribute are passed to GetBag() from AttributeResolution.cpp */
+static bool apply_style_looks_up_zero(struct Theme *theme, struct ResXMLParser *parser, uint32_t def_style_attr)
+{
+	if (def_style_attr != 0 && theme_attribute_is_null_reference(theme, def_style_attr))
+		return true;
+	if (parser) {
+		ssize_t idx = ResXMLParser_indexOfStyle(parser);
+		if (idx >= 0) {
+			struct Res_value value = {0};
+			ResXMLParser_getAttributeValue(parser, (size_t)idx, &value);
+			if (value.dataType == TYPE_REFERENCE) {
+				if (value.data == 0)
+					return true;
+			} else if (value.dataType == TYPE_ATTRIBUTE) {
+				if (theme_attribute_is_null_reference(theme, value.data))
+					return true;
+			}
+		}
+	}
+	return false;
+}
+
+static bool resolve_attrs_looks_up_zero(struct Theme *theme, uint32_t def_style_attr)
+{
+	return def_style_attr != 0 && theme_attribute_is_null_reference(theme, def_style_attr);
+}
+
+/* AttributeResolution.cpp ApplyStyle() with the null-reference guards above */
+static void apply_style_safe(struct AssetManager *am, struct Theme *theme, struct ResXMLParser *parser,
+                             uint32_t def_style_attr, uint32_t def_style_resid,
+                             const uint32_t *attrs, size_t attrs_length,
+                             uint32_t *out_values, uint32_t *out_indices)
+{
+	int indices_idx = 0;
+	uint32_t def_style_theme_flags = 0;
+	const struct ResolvedBag *default_style_bag = get_style_bag(am, theme, def_style_attr, def_style_resid, &def_style_theme_flags);
+	uint32_t xml_style_theme_flags = 0;
+	/* like AttributeResolution.cpp, GetXmlStyleBag() ORs its flags into def_style_theme_flags */
+	const struct ResolvedBag *xml_style_bag = get_xml_style_bag(am, theme, parser, &def_style_theme_flags);
+
+	for (size_t ii = 0; ii < attrs_length; ii++) {
+		const uint32_t cur_ident = attrs[ii];
+		struct style_value value;
+		memset(&value, 0, sizeof(value));
+		value.cookie = -1;
+		uint32_t value_source_resid = 0;
+
+		ssize_t xml_attr_idx = xml_find_attribute(parser, cur_ident);
+		if (xml_attr_idx >= 0) {
+			struct Res_value attribute_value = {0};
+			ResXMLParser_getAttributeValue(parser, (size_t)xml_attr_idx, &attribute_value);
+			value.type = attribute_value.dataType;
+			value.data = attribute_value.data;
+			value_source_resid = ResXMLParser_getSourceResId(parser);
+		}
+
+		if (value.type == TYPE_NULL && value.data != DATA_NULL_EMPTY && xml_style_bag) {
+			const struct ResolvedBag_Entry *entry = bag_find_entry(xml_style_bag, cur_ident);
+			if (entry) {
+				style_value_from_bag(&value, xml_style_bag, entry);
+				value.flags |= xml_style_theme_flags;
+				value_source_resid = entry->style;
+			}
+		}
+
+		if (value.type == TYPE_NULL && value.data != DATA_NULL_EMPTY && default_style_bag) {
+			const struct ResolvedBag_Entry *entry = bag_find_entry(default_style_bag, cur_ident);
+			if (entry) {
+				style_value_from_bag(&value, default_style_bag, entry);
+				value.flags |= def_style_theme_flags;
+				value_source_resid = entry->style;
+			}
+		}
+
+		if (value.type != TYPE_NULL) {
+			theme_resolve_attribute_reference(am, theme, &value);
+		} else if (value.data != DATA_NULL_EMPTY) {
+			struct style_value attr_value;
+			if (theme_get_attribute(theme, cur_ident, &attr_value)) {
+				value = attr_value;
+				style_resolve_reference(am, &value);
+			}
+		}
+
+		if (value.type == TYPE_REFERENCE && value.data == 0) {
+			value.type = TYPE_NULL;
+			value.data = DATA_NULL_UNDEFINED;
+			value.cookie = -1;
+		}
+
+		out_values[STYLE_TYPE] = value.type;
+		out_values[STYLE_DATA] = value.data;
+		out_values[STYLE_ASSET_COOKIE] = value.cookie != -1 ? (uint32_t)(value.cookie + 1) : (uint32_t)-1;
+		out_values[STYLE_RESOURCE_ID] = value.resid;
+		out_values[STYLE_CHANGING_CONFIGURATIONS] = value.flags;
+		out_values[STYLE_DENSITY] = value.config.density;
+		out_values[STYLE_SOURCE_RESOURCE_ID] = value_source_resid;
+
+		if (out_indices && (value.type != TYPE_NULL || value.data == DATA_NULL_EMPTY))
+			out_indices[++indices_idx] = (uint32_t)ii;
+		out_values += STYLE_NUM_ENTRIES;
+	}
+	if (out_indices)
+		out_indices[0] = (uint32_t)indices_idx;
+}
+
+/* AttributeResolution.cpp ResolveAttrs() with the same null-reference guard */
+static bool resolve_attrs_safe(struct AssetManager *am, struct Theme *theme,
+                               uint32_t def_style_attr, uint32_t def_style_resid,
+                               const uint32_t *src_values, size_t src_values_length,
+                               const uint32_t *attrs, size_t attrs_length,
+                               uint32_t *out_values, uint32_t *out_indices)
+{
+	int indices_idx = 0;
+	uint32_t def_style_theme_flags = 0;
+	const struct ResolvedBag *default_style_bag = get_style_bag(am, theme, def_style_attr, def_style_resid, &def_style_theme_flags);
+
+	for (size_t ii = 0; ii < attrs_length; ii++) {
+		const uint32_t cur_ident = attrs[ii];
+		struct style_value value;
+		memset(&value, 0, sizeof(value));
+		value.cookie = -1;
+
+		if (src_values && src_values_length > 0 && src_values[ii] != 0) {
+			value.type = TYPE_ATTRIBUTE;
+			value.data = src_values[ii];
+		} else if (default_style_bag) {
+			const struct ResolvedBag_Entry *entry = bag_find_entry(default_style_bag, cur_ident);
+			if (entry) {
+				style_value_from_bag(&value, default_style_bag, entry);
+				value.flags |= def_style_theme_flags;
+			}
+		}
+
+		if (value.type != TYPE_NULL) {
+			theme_resolve_attribute_reference(am, theme, &value);
+		} else if (value.data != DATA_NULL_EMPTY) {
+			struct style_value attr_value;
+			if (theme_get_attribute(theme, cur_ident, &attr_value)) {
+				value = attr_value;
+				style_resolve_reference(am, &value);
+			}
+		}
+
+		if (value.type == TYPE_REFERENCE && value.data == 0) {
+			value.type = TYPE_NULL;
+			value.data = DATA_NULL_UNDEFINED;
+			value.cookie = -1;
+		}
+
+		out_values[STYLE_TYPE] = value.type;
+		out_values[STYLE_DATA] = value.data;
+		out_values[STYLE_ASSET_COOKIE] = value.cookie != -1 ? (uint32_t)(value.cookie + 1) : (uint32_t)-1;
+		out_values[STYLE_RESOURCE_ID] = value.resid;
+		out_values[STYLE_CHANGING_CONFIGURATIONS] = value.flags;
+		out_values[STYLE_DENSITY] = value.config.density;
+
+		if (out_indices && (value.type != TYPE_NULL || value.data == DATA_NULL_EMPTY))
+			out_indices[++indices_idx] = (uint32_t)ii;
+		out_values += STYLE_NUM_ENTRIES;
+	}
+	if (out_indices)
+		out_indices[0] = (uint32_t)indices_idx;
+	return true;
 }
 
 JNIEXPORT jlong JNICALL Java_android_content_res_AssetManager_openAsset(JNIEnv *env, jobject this, jstring _file_name, jint mode)
@@ -504,10 +839,17 @@ JNIEXPORT jboolean JNICALL Java_android_content_res_AssetManager_resolveAttrs(JN
 		}
 	}
 
-	bool ret = ResolveAttrs(theme, def_style_attr, def_style_res,
-	                        (uint32_t *)values, values_len,
-	                        (uint32_t *)attrs, attrs_len,
-	                        (uint32_t *)out_values, (uint32_t *)out_indices);
+	bool ret;
+	if (resolve_attrs_looks_up_zero(theme, def_style_attr))
+		ret = resolve_attrs_safe(asset_manager, theme, def_style_attr, def_style_res,
+		                         (const uint32_t *)values, values_len,
+		                         (const uint32_t *)attrs, attrs_len,
+		                         (uint32_t *)out_values, (uint32_t *)out_indices);
+	else
+		ret = ResolveAttrs(theme, def_style_attr, def_style_res,
+		                   (uint32_t *)values, values_len,
+		                   (uint32_t *)attrs, attrs_len,
+		                   (uint32_t *)out_values, (uint32_t *)out_indices);
 	overlay_style_values((uint32_t *)out_values, attrs_len);
 	if (out_indices)
 		(*env)->ReleasePrimitiveArrayCritical(env, out_java_indices, out_indices, 0);
@@ -554,7 +896,12 @@ JNIEXPORT void JNICALL Java_android_content_res_AssetManager_applyStyle(JNIEnv *
 
 	jint *attrs = (*env)->GetIntArrayElements(env, java_attrs, 0);
 
-	ApplyStyle(theme, parser, def_style_attr, def_style_res, (uint32_t *)attrs, attrs_len, (uint32_t *)_PTR(out_values), (uint32_t *)_PTR(out_indices));
+	if (apply_style_looks_up_zero(theme, parser, def_style_attr))
+		apply_style_safe(asset_manager, theme, parser, def_style_attr, def_style_res,
+		                 (const uint32_t *)attrs, attrs_len,
+		                 (uint32_t *)_PTR(out_values), (uint32_t *)_PTR(out_indices));
+	else
+		ApplyStyle(theme, parser, def_style_attr, def_style_res, (uint32_t *)attrs, attrs_len, (uint32_t *)_PTR(out_values), (uint32_t *)_PTR(out_indices));
 	overlay_style_values((uint32_t *)_PTR(out_values), attrs_len);
 
 	(*env)->ReleaseIntArrayElements(env, java_attrs, attrs, JNI_ABORT);

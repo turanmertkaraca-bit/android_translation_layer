@@ -99,6 +99,7 @@ public class FaceDetector {
             return;
         }
         fft_initialize(width, height, maxFaces);
+        mInitialized = true;
         mWidth = width;
         mHeight = height;
         mMaxFaces = maxFaces;
@@ -148,7 +149,17 @@ public class FaceDetector {
     /* no user serviceable parts here ... */
     @Override
     protected void finalize() throws Throwable {
-        fft_destroy();
+        try {
+            /* the native FFTEm library may not be available: if the detector was never initialized,
+             * there is nothing to destroy; keep the finalizer quiet instead of throwing UnsatisfiedLinkError */
+            if (mInitialized) {
+                fft_destroy();
+            }
+        } catch (UnsatisfiedLinkError e) {
+            /* the library disappeared or was never loaded */
+        } finally {
+            super.finalize();
+        }
     }
 
     /*
@@ -174,6 +185,7 @@ public class FaceDetector {
     native private void fft_get_face(Face face, int i);
     native private void fft_destroy();
 
+    private boolean mInitialized;
     private long    mFD;
     private long    mSDK;
     private long    mDCR;
