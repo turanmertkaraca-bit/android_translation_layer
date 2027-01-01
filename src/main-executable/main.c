@@ -1060,7 +1060,9 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
 
 	/* extract native libraries from apk: those of the first ABI of the device's list the app has (as
 	 * PackageManager does), and for an ABI that is not the host's start the native bridge for it (as
-	 * the zygote does for such an app) */
+	 * the zygote does for such an app). ATL_SKIP_NATIVES_EXTRACTION trusts that the lib dir is already
+	 * current: a launcher that unpacked the natives (apk-starter) sets it only while that holds, so ATL
+	 * avoids opening and scanning the APK on every launch (see doc/Envs.md). */
 	if (app_abi && !getenv("ATL_SKIP_NATIVES_EXTRACTION")) {
 		char *lib_prefix = g_strdup_printf("lib/%s/", app_abi);
 		extract_from_apk(lib_prefix, "lib/");

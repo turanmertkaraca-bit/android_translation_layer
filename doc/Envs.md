@@ -79,6 +79,13 @@ The following environment variables are recognized by the main executable:
                                 in it getting re-extracted, which would prevent you from replacing libs with native ones
                                 (since bionic_translation linker considers everything inside the app's lib dir non-native)
 
+                                ATL trusts the app's lib dir as-is and does not open the APK to check the libraries when
+                                this is set. A launcher that unpacks the natives itself (apk-starter) may set it for a
+                                launch only after verifying that every `lib/<abi>/` entry of the APK and all of its split
+                                APKs is extracted into `<app data dir>/lib/` and still matches those APKs (same APK
+                                identity, ABI and extracted file sizes); if that check fails it must not set the variable
+                                so that ATL falls back to extracting them.
+
 ---
 
 `ATL_DIRECT_EGL` - if set, SurfaceViews will be mapped directly to a Wayland subsurface or X11 window
