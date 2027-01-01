@@ -35,6 +35,14 @@ JNIEXPORT jobject JNICALL Java_android_graphics_BitmapFactory_nativeDecodeAsset
 
 /*
  * Class:     android_graphics_BitmapFactory
+ * Method:    nativeDecodeByteArrayTexture
+ * Signature: ([BIILandroid/graphics/BitmapFactory/Options;[[B)J
+ */
+JNIEXPORT jlong JNICALL Java_android_graphics_BitmapFactory_nativeDecodeByteArrayTexture
+  (JNIEnv *, jclass, jbyteArray, jint, jint, jobject, jobjectArray);
+
+/*
+ * Class:     android_graphics_BitmapFactory
  * Method:    nativeDecodeByteArray
  * Signature: ([BIILandroid/graphics/BitmapFactory/Options;)Landroid/graphics/Bitmap;
  */

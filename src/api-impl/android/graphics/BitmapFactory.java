@@ -22,7 +22,6 @@ import android.os.Trace;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.util.TypedValue;
-import java.io.ByteArrayInputStream;
 import java.io.FileDescriptor;
 import java.io.FileInputStream;
 import java.io.IOException;
@@ -34,6 +33,9 @@ import java.io.InputStream;
  */
 public class BitmapFactory {
 	private static final int DECODE_BUFFER_SIZE = 16 * 1024;
+	/* returned by the native decoders for an inJustDecodeBounds WebP decode: they already filled in outWidth,
+	 * outHeight, outConfig and outMimeType without decoding the pixels */
+	private static final long BOUNDS_ONLY_TEXTURE = 1;
 
 	public static class Options {
 		/**
@@ -492,10 +494,20 @@ public class BitmapFactory {
 			throw new ArrayIndexOutOfBoundsException();
 		}
 
-		Bitmap bm;
+		Bitmap bm = null;
 
-		InputStream stream = new ByteArrayInputStream(data, offset, length);
-		bm = decodeStream(stream, null, opts);
+		Trace.traceBegin(Trace.TRACE_TAG_GRAPHICS, "decodeBitmap");
+		try {
+			final byte[][] ninePatchChunk = new byte[1][];
+			final long texture = nativeDecodeByteArrayTexture(data, offset, length, opts, ninePatchChunk);
+			bm = decodeTexture(texture, opts, ninePatchChunk);
+			if (bm == null && opts != null && opts.inBitmap != null) {
+				throw new IllegalArgumentException("Problem decoding into existing bitmap");
+			}
+			bm = applyDensityFromOptions(bm, opts);
+		} finally {
+			Trace.traceEnd(Trace.TRACE_TAG_GRAPHICS);
+		}
 
 		return bm;
 	}
@@ -597,6 +609,15 @@ public class BitmapFactory {
 		/* the 9-patch chunk of a PNG goes with the Bitmap, as AOSP's decoder does (getNinePatchChunk()) */
 		final byte[][] ninePatchChunk = new byte[1][];
 		final long texture = nativeDecodeStream(is, tempStorage, outPadding, opts, ninePatchChunk);
+		return decodeTexture(texture, opts, ninePatchChunk);
+	}
+
+	/* make the Bitmap for a texture returned by the native decoder */
+	private static Bitmap decodeTexture(long texture, Options opts, byte[][] ninePatchChunk) {
+		if (opts != null && opts.inJustDecodeBounds && texture == BOUNDS_ONLY_TEXTURE) {
+			/* the native decoder filled in outWidth, outHeight, outConfig and outMimeType */
+			return null;
+		}
 		if (texture == 0) {
 			/* AOSP: outWidth and outHeight are -1 after a failed decode */
 			if (opts != null) {
@@ -703,6 +724,8 @@ public class BitmapFactory {
 
 	private static native long nativeDecodeStream(InputStream is, byte[] storage,
 	                                              Rect padding, Options opts, byte[][] outNinePatchChunk);
+	private static native long nativeDecodeByteArrayTexture(byte[] data, int offset, int length,
+	                                                        Options opts, byte[][] outNinePatchChunk);
 	private static native Bitmap nativeDecodeFileDescriptor(FileDescriptor fd,
 	                                                        Rect padding, Options opts);
 	private static native Bitmap nativeDecodeAsset(int asset, Rect padding, Options opts);
