@@ -428,11 +428,29 @@ static enum titlebar_kind titlebar_kind(void)
 	return TITLEBAR_ATL;
 }
 
+/* The icon name must fit into NAME_MAX together with "-<32 hex>.png" and save_window_icon()'s temporary suffix
+ * ".<pid>.<monotonic>.<random>.tmp". */
+#define WINDOW_ICON_BASE_MAX 160
+
+/* the package name part of the cache file name: no path separators or glob characters, and short enough */
+static char *window_icon_cache_base(const char *name)
+{
+	if (!name || !*name)
+		return NULL;
+	char *base = g_strdup(name);
+	g_strcanon(base, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._", '_');
+	if (strlen(base) > WINDOW_ICON_BASE_MAX)
+		base[WINDOW_ICON_BASE_MAX] = '\0';
+	if (base[0] == '.')
+		base[0] = '_';
+	return base;
+}
+
 /* The cache name includes a hash of the source path and its stat identity, so the APK-extracted icon, the
  * ATL_APP_ICON image and a changed source file each get their own PNG instead of reusing one by package name. */
-static char *window_icon_cache_name(const char *name, const char *source_path)
+static char *window_icon_cache_name(const char *base, const char *source_path)
 {
-	if (!name || !source_path || !*source_path)
+	if (!base || !*base || !source_path || !*source_path)
 		return NULL;
 	GString *identity = g_string_new(source_path);
 	GStatBuf st;
@@ -446,9 +464,41 @@ static char *window_icon_cache_name(const char *name, const char *source_path)
 		g_string_append(identity, "|missing");
 	char *digest = g_compute_checksum_for_string(G_CHECKSUM_SHA256, identity->str, (gssize)identity->len);
 	g_string_free(identity, TRUE);
-	char *icon_name = g_strdup_printf("%s-%.32s", name, digest);
+	char *icon_name = g_strdup_printf("%s-%.32s", base, digest);
 	g_free(digest);
 	return icon_name;
+}
+
+/* keep only the current icon and remove older hashed files and interrupted temporary files of the same base */
+static void prune_window_icon_cache(const char *dir_path, const char *base, const char *keep_file_name)
+{
+	GDir *dir = g_dir_open(dir_path, 0, NULL);
+	if (!dir)
+		return;
+	char *hashed_prefix = g_strdup_printf("%s-", base);
+	char *legacy_tmp_prefix = g_strdup_printf("%s.png.", base);
+	const char *entry;
+	while ((entry = g_dir_read_name(dir))) {
+		if (keep_file_name && !strcmp(entry, keep_file_name))
+			continue;
+		gboolean stale = FALSE;
+		if (g_str_has_prefix(entry, hashed_prefix)) {
+			/* <base>-<hash>.png, and an interrupted <base>-<hash>.png.<pid>.<time>.<rand>.tmp */
+			if (g_str_has_suffix(entry, ".png") || g_str_has_suffix(entry, ".tmp"))
+				stale = TRUE;
+		} else if (g_str_has_prefix(entry, legacy_tmp_prefix) && g_str_has_suffix(entry, ".tmp")) {
+			/* an interrupted temporary file of the former <base>.png cache file */
+			stale = TRUE;
+		}
+		if (!stale)
+			continue;
+		char *path = g_build_filename(dir_path, entry, NULL);
+		g_unlink(path);
+		g_free(path);
+	}
+	g_free(legacy_tmp_prefix);
+	g_free(hashed_prefix);
+	g_dir_close(dir);
 }
 
 static gboolean save_window_icon(GdkTexture *texture, const char *path)
@@ -467,23 +517,31 @@ static gboolean save_window_icon(GdkTexture *texture, const char *path)
 static void set_window_icon_name(GtkWindow *window, GdkTexture *texture, const char *name, const char *source_path)
 {
 	char *dir = g_build_filename(g_get_user_cache_dir(), "atl", "window-icons", NULL);
-	char *icon_name = window_icon_cache_name(name, source_path);
+	char *base = window_icon_cache_base(name);
+	char *icon_name = window_icon_cache_name(base, source_path);
 	if (!icon_name) {
+		g_free(base);
 		g_free(dir);
 		return;
 	}
 	char *file_name = g_strconcat(icon_name, ".png", NULL);
 	char *path = g_build_filename(dir, file_name, NULL);
 	gboolean have_icon = g_file_test(path, G_FILE_TEST_IS_REGULAR);
-	if (!have_icon && g_mkdir_with_parents(dir, 0700) == 0)
+	gboolean wrote_icon = FALSE;
+	if (!have_icon && g_mkdir_with_parents(dir, 0700) == 0) {
 		have_icon = save_window_icon(texture, path);
+		wrote_icon = have_icon;
+	}
 	if (have_icon) {
 		gtk_icon_theme_add_search_path(gtk_icon_theme_get_for_display(gtk_widget_get_display(GTK_WIDGET(window))), dir);
 		gtk_window_set_icon_name(window, icon_name);
 	}
+	if (wrote_icon)
+		prune_window_icon_cache(dir, base, file_name);
 	g_free(path);
 	g_free(file_name);
 	g_free(icon_name);
+	g_free(base);
 	g_free(dir);
 }
 
@@ -1101,6 +1159,8 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
 	gtk_style_context_add_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(cssProvider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
 
 	prepare_main_looper(env);
+	/* Context's native methods may first run on a worker thread: snapshot GTK/GDK state on the main thread first */
+	appearance_gtk_state_init();
 
 	/* extract native libraries from apk: those of the first ABI of the device's list the app has (as
 	 * PackageManager does), and for an ABI that is not the host's start the native bridge for it (as

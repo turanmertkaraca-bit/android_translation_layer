@@ -24,11 +24,9 @@
 /* the main thread that runs GTK and the Java main looper (android_os_MessageQueue.c) */
 extern GThread *main_thread_id;
 
-static void monitor_changed_cb(GdkSurface *surface, GdkMonitor *monitor, jobject configuration)
+static void apply_monitor_size_to_config(int geometry_width, int geometry_height, jobject configuration)
 {
 	JNIEnv *env = get_jni_env();
-	GdkRectangle geometry;
-	gdk_monitor_get_geometry(monitor, &geometry);
 	if (!configuration)
 		configuration = _GET_STATIC_OBJ_FIELD(_CACHED_CLASS(Context), "sys_config", "Landroid/content/res/Configuration;");
 
@@ -40,8 +38,8 @@ static void monitor_changed_cb(GdkSurface *surface, GdkMonitor *monitor, jobject
 	int window_height = (*env)->GetStaticIntField(env, display, _STATIC_FIELD_ID(display, "window_height", "I"));
 	int logical_display_width = 0, logical_display_height = 0;
 	gboolean rotated_display = activity_orientation_logical_display_size(&logical_display_width, &logical_display_height);
-	int display_width = rotated_display ? logical_display_width : geometry.width;
-	int display_height = rotated_display ? logical_display_height : geometry.height;
+	int display_width = rotated_display ? logical_display_width : geometry_width;
+	int display_height = rotated_display ? logical_display_height : geometry_height;
 	int screen_width_dp = window_width > 0 ? MIN(window_width, display_width) : display_width;
 	int screen_height_dp = window_height > 0 ? MIN(window_height, display_height) : display_height;
 	_SET_INT_FIELD(configuration, "screenWidthDp", screen_width_dp);
@@ -61,6 +59,15 @@ static void monitor_changed_cb(GdkSurface *surface, GdkMonitor *monitor, jobject
 	screen_layout = (*env)->CallStaticIntMethod(env, config_class, _STATIC_METHOD(config_class, "reduceScreenLayout", "(III)I"), screen_layout,
 	                                            MAX(screen_width_dp, screen_height_dp), MIN(screen_width_dp, screen_height_dp));
 	_SET_INT_FIELD(configuration, "screenLayout", screen_layout);
+}
+
+static void monitor_changed_cb(GdkSurface *surface, GdkMonitor *monitor, jobject configuration)
+{
+	if (!monitor)
+		return;
+	GdkRectangle geometry;
+	gdk_monitor_get_geometry(monitor, &geometry);
+	apply_monitor_size_to_config(geometry.width, geometry.height, configuration);
 }
 
 /* The appearance of the desktop, from the XDG settings portal (namespace org.freedesktop.appearance) and
@@ -101,6 +108,211 @@ static guint32 appearance_applied_night = 0;
 static jfloat appearance_applied_contrast = 0;
 static guint32 appearance_applied_accent = 0;
 
+/* Context's native methods can run on a worker thread (when Context is first initialized there), while GTK and GDK
+ * objects belong to the main thread. This snapshot of the state they need is taken and refreshed through
+ * main-context handlers only; other threads read the last snapshot instead of calling GTK/GDK. */
+struct appearance_gtk_snapshot {
+	gboolean initialized;
+	gboolean dark;
+	gboolean keyboard;
+	gint monitor_width;
+	gint monitor_height;
+	gdouble max_scale;
+};
+static GMutex appearance_gtk_snapshot_lock;
+static struct appearance_gtk_snapshot appearance_gtk_snapshot;
+static gboolean appearance_gtk_snapshot_scheduled;
+static gboolean appearance_settings_hooked;
+static gboolean appearance_display_hooked;
+static gboolean appearance_seat_hooked;
+
+static gboolean appearance_on_main_thread(void)
+{
+	return !main_thread_id || g_thread_self() == main_thread_id;
+}
+
+static gboolean appearance_gtk_settings_dark(void)
+{
+	GtkSettings *settings = gtk_settings_get_default();
+#if GTK_CHECK_VERSION(4, 20, 0)
+	/* gtk-application-prefer-dark-theme is deprecated in GTK 4.20 and warns when accessed */
+	int scheme = 0; /* GTK_INTERFACE_COLOR_SCHEME_UNSUPPORTED */
+	if (settings)
+		g_object_get(settings, "gtk-interface-color-scheme", &scheme, NULL);
+	return scheme == 2 /* GTK_INTERFACE_COLOR_SCHEME_DARK */;
+#else
+	gboolean dark = FALSE;
+	if (settings)
+		g_object_get(settings, "gtk-application-prefer-dark-theme", &dark, NULL);
+	return dark;
+#endif
+}
+
+static void appearance_refresh_gtk_snapshot_on_main(void)
+{
+	if (!appearance_on_main_thread())
+		return;
+	struct appearance_gtk_snapshot snapshot = {0};
+	snapshot.initialized = TRUE;
+	snapshot.dark = appearance_gtk_settings_dark();
+	snapshot.max_scale = 1.0;
+	GdkDisplay *display = gdk_display_get_default();
+	if (display) {
+		GListModel *monitors = gdk_display_get_monitors(display);
+		if (monitors) {
+			guint n_monitors = g_list_model_get_n_items(monitors);
+			for (guint i = 0; i < n_monitors; i++) {
+				GdkMonitor *monitor = g_list_model_get_item(monitors, i);
+				if (!monitor)
+					continue;
+				if (i == 0) {
+					GdkRectangle geometry = {0};
+					gdk_monitor_get_geometry(monitor, &geometry);
+					snapshot.monitor_width = geometry.width;
+					snapshot.monitor_height = geometry.height;
+				}
+				double scale = gdk_monitor_get_scale(monitor);
+				if (scale > snapshot.max_scale)
+					snapshot.max_scale = scale;
+				g_object_unref(monitor);
+			}
+		}
+		GdkSeat *seat = gdk_display_get_default_seat(display);
+		snapshot.keyboard = seat && (gdk_seat_get_capabilities(seat) & GDK_SEAT_CAPABILITY_KEYBOARD);
+	}
+	g_mutex_lock(&appearance_gtk_snapshot_lock);
+	appearance_gtk_snapshot = snapshot;
+	g_mutex_unlock(&appearance_gtk_snapshot_lock);
+}
+
+static void appearance_gtk_settings_changed(GObject *settings, GParamSpec *pspec, gpointer user_data)
+{
+	(void)settings;
+	(void)user_data;
+	if (!pspec)
+		return;
+	if (!strcmp(pspec->name, "gtk-application-prefer-dark-theme") || !strcmp(pspec->name, "gtk-interface-color-scheme"))
+		appearance_refresh_gtk_snapshot_on_main();
+}
+
+static void appearance_gtk_display_state_changed(GObject *object, GParamSpec *pspec, gpointer user_data)
+{
+	(void)object;
+	(void)pspec;
+	(void)user_data;
+	appearance_refresh_gtk_snapshot_on_main();
+}
+
+static void appearance_hook_monitors_on_main(GListModel *monitors)
+{
+	guint n_monitors = g_list_model_get_n_items(monitors);
+	for (guint i = 0; i < n_monitors; i++) {
+		GdkMonitor *monitor = g_list_model_get_item(monitors, i);
+		if (!monitor)
+			continue;
+		if (!g_object_get_data(G_OBJECT(monitor), "atl-appearance-hook")) {
+			g_object_set_data(G_OBJECT(monitor), "atl-appearance-hook", GINT_TO_POINTER(1));
+			g_signal_connect(monitor, "notify", G_CALLBACK(appearance_gtk_display_state_changed), NULL);
+		}
+		g_object_unref(monitor);
+	}
+}
+
+static void appearance_gtk_monitors_changed(GListModel *monitors, guint position, guint removed, guint added, gpointer user_data)
+{
+	(void)position;
+	(void)removed;
+	(void)added;
+	(void)user_data;
+	appearance_hook_monitors_on_main(monitors);
+	appearance_refresh_gtk_snapshot_on_main();
+}
+
+static void appearance_hook_gtk_state_on_main(void)
+{
+	if (!appearance_on_main_thread())
+		return;
+	if (!appearance_settings_hooked) {
+		GtkSettings *settings = gtk_settings_get_default();
+		if (settings) {
+			g_signal_connect(settings, "notify", G_CALLBACK(appearance_gtk_settings_changed), NULL);
+			appearance_settings_hooked = TRUE;
+		}
+	}
+	if (!appearance_display_hooked) {
+		GdkDisplay *display = gdk_display_get_default();
+		if (display) {
+			GListModel *monitors = gdk_display_get_monitors(display);
+			if (monitors) {
+				g_signal_connect(monitors, "items-changed", G_CALLBACK(appearance_gtk_monitors_changed), NULL);
+				appearance_hook_monitors_on_main(monitors);
+			}
+			g_signal_connect(display, "notify", G_CALLBACK(appearance_gtk_display_state_changed), NULL);
+			appearance_display_hooked = TRUE;
+		}
+	}
+	if (!appearance_seat_hooked) {
+		GdkDisplay *display = gdk_display_get_default();
+		GdkSeat *seat = display ? gdk_display_get_default_seat(display) : NULL;
+		if (seat) {
+			g_signal_connect(seat, "notify", G_CALLBACK(appearance_gtk_display_state_changed), NULL);
+			appearance_seat_hooked = TRUE;
+		}
+	}
+}
+
+static gboolean appearance_gtk_snapshot_refresh_cb(gpointer user_data)
+{
+	(void)user_data;
+	appearance_hook_gtk_state_on_main();
+	appearance_refresh_gtk_snapshot_on_main();
+	g_mutex_lock(&appearance_gtk_snapshot_lock);
+	appearance_gtk_snapshot_scheduled = FALSE;
+	g_mutex_unlock(&appearance_gtk_snapshot_lock);
+	return G_SOURCE_REMOVE;
+}
+
+static void appearance_schedule_gtk_snapshot_refresh(void)
+{
+	g_mutex_lock(&appearance_gtk_snapshot_lock);
+	gboolean schedule = !appearance_gtk_snapshot_scheduled;
+	appearance_gtk_snapshot_scheduled = TRUE;
+	g_mutex_unlock(&appearance_gtk_snapshot_lock);
+	if (schedule)
+		g_main_context_invoke(NULL, appearance_gtk_snapshot_refresh_cb, NULL);
+}
+
+/* main.c: take the main-thread snapshot (and hook GTK settings/display changes) before app threads can use it */
+void appearance_gtk_state_init(void)
+{
+	if (!appearance_on_main_thread()) {
+		appearance_schedule_gtk_snapshot_refresh();
+		return;
+	}
+	appearance_hook_gtk_state_on_main();
+	appearance_refresh_gtk_snapshot_on_main();
+}
+
+/* Off the main thread this only reads the last main-thread snapshot (scheduling an update if none was taken yet),
+ * never GTK/GDK; on the main thread it refreshes it first. */
+static void appearance_get_gtk_snapshot(struct appearance_gtk_snapshot *snapshot)
+{
+	if (appearance_on_main_thread()) {
+		appearance_gtk_state_init();
+		g_mutex_lock(&appearance_gtk_snapshot_lock);
+		*snapshot = appearance_gtk_snapshot;
+		g_mutex_unlock(&appearance_gtk_snapshot_lock);
+		return;
+	}
+	g_mutex_lock(&appearance_gtk_snapshot_lock);
+	*snapshot = appearance_gtk_snapshot;
+	g_mutex_unlock(&appearance_gtk_snapshot_lock);
+	if (!snapshot->initialized) {
+		snapshot->max_scale = 1.0;
+		appearance_schedule_gtk_snapshot_refresh();
+	}
+}
+
 static int appearance_key_index(const char *key)
 {
 	if (!strcmp(key, "color-scheme"))
@@ -114,16 +326,18 @@ static int appearance_key_index(const char *key)
 
 static jint appearance_ui_mode_night(void)
 {
-	gboolean dark = color_scheme == 1;
-	if (!appearance_from_portal) {
-#if GTK_CHECK_VERSION(4, 20, 0)
-		/* gtk-application-prefer-dark-theme is deprecated in GTK 4.20 and warns when accessed */
-		int scheme = 0; /* GTK_INTERFACE_COLOR_SCHEME_UNSUPPORTED */
-		g_object_get(gtk_settings_get_default(), "gtk-interface-color-scheme", &scheme, NULL);
-		dark = scheme == 2 /* GTK_INTERFACE_COLOR_SCHEME_DARK */;
-#else
-		g_object_get(gtk_settings_get_default(), "gtk-application-prefer-dark-theme", &dark, NULL);
-#endif
+	gboolean dark;
+	if (appearance_from_portal) {
+		dark = color_scheme == 1;
+	} else if (appearance_on_main_thread()) {
+		dark = appearance_gtk_settings_dark();
+		g_mutex_lock(&appearance_gtk_snapshot_lock);
+		appearance_gtk_snapshot.dark = dark;
+		g_mutex_unlock(&appearance_gtk_snapshot_lock);
+	} else {
+		struct appearance_gtk_snapshot snapshot;
+		appearance_get_gtk_snapshot(&snapshot);
+		dark = snapshot.dark;
 	}
 	return dark ? /*UI_MODE_NIGHT_YES*/ 0x20 : /*UI_MODE_NIGHT_NO*/ 0x10;
 }
@@ -136,13 +350,16 @@ static jfloat appearance_contrast(void)
 static gboolean appearance_apply_gtk_color_scheme_on_main(gpointer data)
 {
 	guint32 scheme = GPOINTER_TO_UINT(data);
+	GtkSettings *settings = gtk_settings_get_default();
+	if (settings) {
 #if GTK_CHECK_VERSION(4, 20, 0)
-	/* 0 UNSUPPORTED, 1 DEFAULT, 2 DARK, 3 LIGHT (GtkInterfaceColorScheme) */
-	g_object_set(gtk_settings_get_default(), "gtk-interface-color-scheme",
-	             scheme == 1 ? 2 : scheme == 2 ? 3 : 1, NULL);
+		/* 0 UNSUPPORTED, 1 DEFAULT, 2 DARK, 3 LIGHT (GtkInterfaceColorScheme) */
+		g_object_set(settings, "gtk-interface-color-scheme",
+		             scheme == 1 ? 2 : scheme == 2 ? 3 : 1, NULL);
 #else
-	g_object_set(gtk_settings_get_default(), "gtk-application-prefer-dark-theme", scheme == 1, NULL);
+		g_object_set(settings, "gtk-application-prefer-dark-theme", scheme == 1, NULL);
 #endif
+	}
 	return G_SOURCE_REMOVE;
 }
 
@@ -151,7 +368,7 @@ static void appearance_apply_gtk_color_scheme(void)
 	/* GtkSettings is a GTK object: if Context's static init runs on a worker thread, apply the cached color
 	 * scheme on the main thread instead */
 	guint32 scheme = color_scheme;
-	if (main_thread_id && g_thread_self() != main_thread_id)
+	if (!appearance_on_main_thread())
 		g_main_context_invoke(NULL, appearance_apply_gtk_color_scheme_on_main, GUINT_TO_POINTER(scheme));
 	else
 		appearance_apply_gtk_color_scheme_on_main(GUINT_TO_POINTER(scheme));
@@ -404,13 +621,14 @@ static void appearance_bus_ready(GObject *source, GAsyncResult *result, gpointer
 /* Start the portal connection on the global default main context (NULL means the global default, not the
  * calling thread's thread-default context), so replies and signals reach the loop that GTK runs even when
  * Context's static initializer runs on a worker thread. */
-static void appearance_start_portal(gpointer user_data)
+static gboolean appearance_start_portal(gpointer user_data)
 {
 	(void)user_data;
 	GMainContext *context = g_main_context_default();
 	g_main_context_push_thread_default(context);
 	g_bus_get(G_BUS_TYPE_SESSION, NULL, appearance_bus_ready, NULL);
 	g_main_context_pop_thread_default(context);
+	return G_SOURCE_REMOVE;
 }
 
 /* Apply the cached appearance at once and ask the portal asynchronously: the startup (and a portal that
@@ -484,29 +702,23 @@ void update_display_config_for_window(GtkWindow *window)
 /* the highest scale of the monitors, since the window can be moved to any of them */
 JNIEXPORT jdouble JNICALL Java_android_content_Context_native_1getMonitorScale(JNIEnv *env, jclass this)
 {
-	GListModel *monitors = gdk_display_get_monitors(gdk_display_get_default());
-	double scale = 1;
-	for (guint i = 0; i < g_list_model_get_n_items(monitors); i++) {
-		GdkMonitor *m = g_list_model_get_item(monitors, i);
-		scale = MAX(scale, gdk_monitor_get_scale(m));
-		g_object_unref(m);
-	}
-	return scale;
+	struct appearance_gtk_snapshot snapshot;
+	appearance_get_gtk_snapshot(&snapshot);
+	return snapshot.max_scale;
 }
 
 JNIEXPORT void JNICALL Java_android_content_Context_native_1updateConfig(JNIEnv *env, jclass this, jobject config)
 {
-	GdkDisplay *display = gdk_display_get_default();
-	GdkMonitor *monitor = g_list_model_get_item(gdk_display_get_monitors(display), 0);
-	monitor_changed_cb(NULL, monitor, config);
+	struct appearance_gtk_snapshot snapshot;
+	appearance_get_gtk_snapshot(&snapshot);
+	apply_monitor_size_to_config(snapshot.monitor_width, snapshot.monitor_height, config);
 
 	/* DisplayContent.computeScreenConfiguration() and PhoneWindowManager.adjustConfigurationLw(): a keyboard
 	 * makes the configuration QWERTY with the hard keyboard not hidden, without one it is NOKEYS with the hard
 	 * keyboard hidden (the soft input stays, ATL shows GTK's). Navigation is DPAD only for a device with
 	 * DPAD_CENTER as well (EventHub's DPAD_REQUIRED_KEYCODES), which a PC keyboard has not (KEY_SELECT in
 	 * Generic.kl): NONAV, so navigation is hidden. */
-	GdkSeat *seat = gdk_display_get_default_seat(display);
-	gboolean keyboard = seat && (gdk_seat_get_capabilities(seat) & GDK_SEAT_CAPABILITY_KEYBOARD);
+	gboolean keyboard = snapshot.keyboard;
 	_SET_INT_FIELD(config, "keyboard", keyboard ? /*KEYBOARD_QWERTY*/ 2 : /*KEYBOARD_NOKEYS*/ 1);
 	_SET_INT_FIELD(config, "keyboardHidden", /*KEYBOARDHIDDEN_NO*/ 1);
 	_SET_INT_FIELD(config, "hardKeyboardHidden", keyboard ? /*HARDKEYBOARDHIDDEN_NO*/ 1 : /*HARDKEYBOARDHIDDEN_YES*/ 2);

@@ -71,6 +71,10 @@ static gboolean custom_draw_cache_disabled(void)
  * recorded draws at once: a GskRenderNode holds the resolved colors, fonts and icons of the GTK widgets in it.
  * Weakly, through dispose, so a widget never stays in the table after it is gone. */
 static GHashTable *wrapper_widgets;
+static GMutex wrapper_invalidation_lock;
+static gboolean wrapper_invalidation_scheduled;
+
+extern GThread *main_thread_id;
 
 static void register_wrapper_for_cache_invalidation(WrapperWidget *wrapper)
 {
@@ -97,9 +101,7 @@ static gboolean clear_wrapper_draw_cache(WrapperWidget *wrapper)
 	return had_cache;
 }
 
-/* the GTK style or settings changed (theme, fonts, light/dark, CSS providers, theme overlay): every cached draw
- * was recorded with the old style and must be recorded again, then redrawn. Main thread only. */
-void wrapper_widget_invalidate_all_draw_caches(void)
+static void invalidate_all_draw_caches_on_main(void)
 {
 	if (!wrapper_widgets)
 		return;
@@ -113,8 +115,35 @@ void wrapper_widget_invalidate_all_draw_caches(void)
 	}
 }
 
-/* GtkSettings notifies theme, font, icon theme and color scheme changes (the settings portal and system_theme.c
- * update them while the app runs). */
+static gboolean invalidate_all_draw_caches_idle(gpointer user_data)
+{
+	(void)user_data;
+	g_mutex_lock(&wrapper_invalidation_lock);
+	wrapper_invalidation_scheduled = FALSE;
+	g_mutex_unlock(&wrapper_invalidation_lock);
+	invalidate_all_draw_caches_on_main();
+	return G_SOURCE_REMOVE;
+}
+
+/* the GTK style or settings changed (theme, fonts, light/dark, CSS providers, theme overlay): every cached draw
+ * was recorded with the old style and must be recorded again, then redrawn. The widgets belong to the main
+ * thread: a call from another thread coalesces into one main-context dispatch. */
+void wrapper_widget_invalidate_all_draw_caches(void)
+{
+	if (main_thread_id && g_thread_self() != main_thread_id) {
+		g_mutex_lock(&wrapper_invalidation_lock);
+		gboolean schedule = !wrapper_invalidation_scheduled;
+		wrapper_invalidation_scheduled = TRUE;
+		g_mutex_unlock(&wrapper_invalidation_lock);
+		if (schedule)
+			g_main_context_invoke(NULL, invalidate_all_draw_caches_idle, NULL);
+		return;
+	}
+	invalidate_all_draw_caches_on_main();
+}
+
+/* GtkSettings notifies theme, font, icon theme, color scheme and font rendering changes (the settings portal and
+ * system_theme.c update them while the app runs). */
 static void settings_style_changed(GObject *settings, GParamSpec *pspec, gpointer user_data)
 {
 	(void)settings;
@@ -123,7 +152,10 @@ static void settings_style_changed(GObject *settings, GParamSpec *pspec, gpointe
 		return;
 	const char *name = pspec->name;
 	if (!strcmp(name, "gtk-theme-name") || !strcmp(name, "gtk-font-name") || !strcmp(name, "gtk-icon-theme-name")
-	    || !strcmp(name, "gtk-application-prefer-dark-theme") || !strcmp(name, "gtk-interface-color-scheme"))
+	    || !strcmp(name, "gtk-application-prefer-dark-theme") || !strcmp(name, "gtk-interface-color-scheme")
+	    || !strcmp(name, "gtk-xft-dpi") || !strcmp(name, "gtk-font-rendering")
+	    || !strcmp(name, "gtk-xft-antialias") || !strcmp(name, "gtk-xft-hinting") || !strcmp(name, "gtk-xft-hintstyle")
+	    || !strcmp(name, "gtk-xft-rgba") || !strcmp(name, "gtk-hint-font-metrics"))
 		wrapper_widget_invalidate_all_draw_caches();
 }
 
